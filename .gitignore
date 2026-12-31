@@ -1,0 +1,14 @@
+node_modules/
+dist/
+build/
+buildinfo.json
+CMakeUserPresets.json
+vega-app/assets/web/
+.env
+.env.*
+.spotify-session.local.json
+*.vpkg
+*.log
+.DS_Store
+coverage/
+.tmp/

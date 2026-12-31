@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Web typecheck, test, and build
+        run: |
+          npm --prefix web ci
+          npm --prefix web run typecheck
+          npm --prefix web test
+          npm --prefix web run build
+
+      - name: LocalHttpServer TypeScript build and test
+        run: |
+          npm --prefix vega-local-server ci
+          npm --prefix vega-local-server run build:js
+          npm --prefix vega-local-server test
+
+      - name: Vega app typecheck and test
+        run: |
+          npm --prefix vega-app ci
+          npx --prefix vega-app tsc --noEmit -p vega-app/tsconfig.json
+          npm --prefix vega-app test

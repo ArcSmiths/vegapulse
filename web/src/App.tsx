@@ -4,6 +4,7 @@ import { SidebarRail } from './components/SidebarRail';
 import {
   DEMO_ALBUMS,
   DEMO_DEVICES,
+  DEMO_LYRICS,
   DEMO_PLAYBACK,
   DEMO_PLAYLISTS,
   DEMO_TRACKS,
@@ -50,6 +51,11 @@ import {
   SpotifyPlayerEngine,
   collectStaticDiagnostics,
 } from './spotify/playerEngine';
+import {
+  clearLyricsCache,
+  fetchTrackLyrics,
+  type TrackLyrics,
+} from './spotify/lyrics';
 import type {
   AuthSession,
   CollectionRef,
@@ -99,6 +105,25 @@ export function App() {
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [lyrics, setLyrics] = useState<TrackLyrics | null>(null);
+  const [lyricsLoading, setLyricsLoading] = useState(false);
+  const [ambientMode, setAmbientMode] = useState(false);
+  const [npDrawerOpen, setNpDrawerOpen] = useState(false);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const ambientModeRef = useRef(false);
+  ambientModeRef.current = ambientMode;
+  const lastFocusHintRef = useRef<{
+    id?: string;
+    ariaLabel?: string;
+    focusKey?: string;
+    text?: string;
+  } | null>(null);
+  const ambientRestoreTimerRef = useRef<number | null>(null);
+  const ambientIdleTimerRef = useRef<number | null>(null);
+  const canAutoAmbientRef = useRef(false);
+  const currentTrack = playback?.track ?? null;
+  const currentTrackRef = useRef<SpotifyTrack | null>(currentTrack);
+  currentTrackRef.current = currentTrack;
 
   const apiRef = useRef<SpotifyApiClient | null>(null);
   const engineRef = useRef<SpotifyPlayerEngine | null>(null);
@@ -129,6 +154,11 @@ export function App() {
     setCollectionTracks([]);
     setCollectionLoading(false);
     setAmbientColor({ r: 29, g: 185, b: 84 });
+    setLyrics(null);
+    setLyricsLoading(false);
+    setAmbientMode(false);
+    setNpDrawerOpen(false);
+    clearLyricsCache();
   }, []);
 
   const showToast = useCallback((message: string, tone: 'info' | 'ok' | 'error' = 'info') => {
@@ -466,6 +496,180 @@ export function App() {
       cancelled = true;
     };
   }, [currentArtUrl]);
+
+  const clearAmbientIdleTimer = useCallback(() => {
+    if (ambientIdleTimerRef.current !== null) {
+      window.clearTimeout(ambientIdleTimerRef.current);
+      ambientIdleTimerRef.current = null;
+    }
+  }, []);
+
+  const enterAmbientMode = useCallback(() => {
+    clearAmbientIdleTimer();
+    if (ambientRestoreTimerRef.current !== null) {
+      window.clearTimeout(ambientRestoreTimerRef.current);
+      ambientRestoreTimerRef.current = null;
+    }
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== document.body) {
+      lastFocusHintRef.current = {
+        id: active.id || undefined,
+        ariaLabel: active.getAttribute('aria-label') || undefined,
+        focusKey: active.getAttribute('data-focus-key') || undefined,
+        text: active.textContent?.trim() || undefined,
+      };
+    } else {
+      lastFocusHintRef.current = null;
+    }
+    ambientModeRef.current = true;
+    setAmbientMode(true);
+  }, [clearAmbientIdleTimer]);
+
+  const scheduleAmbientIdleTimer = useCallback(() => {
+    clearAmbientIdleTimer();
+    if (!canAutoAmbientRef.current || ambientModeRef.current) {
+      return;
+    }
+    ambientIdleTimerRef.current = window.setTimeout(() => {
+      ambientIdleTimerRef.current = null;
+      enterAmbientMode();
+    }, 25_000);
+  }, [clearAmbientIdleTimer, enterAmbientMode]);
+
+  const exitAmbientMode = useCallback(() => {
+    if (!ambientModeRef.current) {
+      return;
+    }
+    ambientModeRef.current = false;
+    setAmbientMode(false);
+    scheduleAmbientIdleTimer();
+    if (ambientRestoreTimerRef.current !== null) {
+      window.clearTimeout(ambientRestoreTimerRef.current);
+    }
+    ambientRestoreTimerRef.current = window.setTimeout(() => {
+      ambientRestoreTimerRef.current = null;
+      const hint = lastFocusHintRef.current;
+      lastFocusHintRef.current = null;
+      const root = mainRef.current || document;
+      const allFocusable = Array.from(
+        root.querySelectorAll<HTMLElement>('[data-focusable="true"]'),
+      ).filter((el) => !el.hasAttribute('disabled') && el.getAttribute('aria-disabled') !== 'true');
+      let target: HTMLElement | null = null;
+      if (hint) {
+        if (hint.id) {
+          target = allFocusable.find((el) => el.id === hint.id) ?? null;
+        }
+        if (!target && hint.ariaLabel) {
+          target =
+            allFocusable.find((el) => el.getAttribute('aria-label') === hint.ariaLabel) ?? null;
+        }
+        if (!target && hint.focusKey) {
+          target =
+            allFocusable.find((el) => el.getAttribute('data-focus-key') === hint.focusKey) ?? null;
+        }
+        if (!target && hint.text) {
+          target = allFocusable.find((el) => el.textContent?.trim() === hint.text) ?? null;
+        }
+      }
+      const next = target ?? pickInitialFocus(root);
+      if (next) {
+        focusElement(next);
+      }
+    }, 20);
+  }, [scheduleAmbientIdleTimer]);
+
+  useEffect(() => {
+    return () => {
+      clearAmbientIdleTimer();
+      if (ambientRestoreTimerRef.current !== null) {
+        window.clearTimeout(ambientRestoreTimerRef.current);
+      }
+    };
+  }, [clearAmbientIdleTimer]);
+
+  // Fetch synced lyrics only when Now Playing is visible
+  const currentTrackKey = currentTrack?.uri || currentTrack?.id || '';
+  const hasTrack = Boolean(currentTrackKey);
+  useEffect(() => {
+    const track = currentTrackRef.current;
+    if (activeSection !== 'now-playing' || !track) {
+      return;
+    }
+    if (demoMode) {
+      setLyrics(DEMO_LYRICS[track.id] ?? null);
+      setLyricsLoading(false);
+      return;
+    }
+    if (track.mediaType === 'episode') {
+      setLyrics(null);
+      setLyricsLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    setLyrics(null);
+    setLyricsLoading(true);
+    void fetchTrackLyrics(track, { signal: controller.signal }).then((result) => {
+      if (!cancelled) {
+        setLyrics(result);
+        setLyricsLoading(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [activeSection, currentTrackKey, demoMode]);
+
+  // Clear Ambient Mode if leaving Now Playing or losing active track
+  useEffect(() => {
+    if (!hasTrack || activeSection !== 'now-playing' || Boolean(selectedCollection) || !(session || demoMode)) {
+      if (ambientModeRef.current) {
+        exitAmbientMode();
+      }
+    }
+  }, [activeSection, demoMode, exitAmbientMode, hasTrack, selectedCollection, session]);
+
+  // Auto-enter Living-Room Ambient Mode after 25s of idle playback on Now Playing
+  const canAutoAmbient =
+    Boolean(session || demoMode) &&
+    activeSection === 'now-playing' &&
+    hasTrack &&
+    Boolean(playback?.isPlaying) &&
+    !selectedCollection &&
+    !npDrawerOpen;
+  canAutoAmbientRef.current = canAutoAmbient;
+
+  useEffect(() => {
+    if (!canAutoAmbient) {
+      clearAmbientIdleTimer();
+      return;
+    }
+    scheduleAmbientIdleTimer();
+    const handleActivity = () => {
+      if (ambientModeRef.current) {
+        exitAmbientMode();
+      } else {
+        scheduleAmbientIdleTimer();
+      }
+    };
+    const onPointerDown = () => handleActivity();
+    const onPointerMove = (e: MouseEvent) => {
+      const prev = lastPointerRef.current;
+      if (prev && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 8) {
+        return;
+      }
+      lastPointerRef.current = { x: e.clientX, y: e.clientY };
+      handleActivity();
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('mousemove', onPointerMove);
+    return () => {
+      clearAmbientIdleTimer();
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('mousemove', onPointerMove);
+    };
+  }, [canAutoAmbient, clearAmbientIdleTimer, exitAmbientMode, scheduleAmbientIdleTimer]);
 
   // Sync liked status for current track using Feb 2026 /me/library/contains
   useEffect(() => {
@@ -868,6 +1072,10 @@ export function App() {
   }, []);
 
   const handleBackAction = useCallback(() => {
+    if (ambientModeRef.current) {
+      exitAmbientMode();
+      return true;
+    }
     if (selectedCollection) {
       setSelectedCollection(null);
       return true;
@@ -877,7 +1085,7 @@ export function App() {
       return true;
     }
     return false;
-  }, [activeSection, demoMode, selectedCollection, session]);
+  }, [activeSection, demoMode, exitAmbientMode, selectedCollection, session]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -899,6 +1107,12 @@ export function App() {
         void handlePrevious();
         return;
       }
+      if (ambientModeRef.current) {
+        event.preventDefault();
+        exitAmbientMode();
+        return;
+      }
+      scheduleAmbientIdleTimer();
       if (event.key === 'Escape' || event.key === 'BrowserBack') {
         if (handleBackAction()) event.preventDefault();
         return;
@@ -947,7 +1161,7 @@ export function App() {
       window.removeEventListener('keydown', onKeyDown);
       delete window.__onVegaMediaKey;
     };
-  }, [ensureAudioActivated, handleBackAction, handleNext, handlePrevious, handleTogglePlay]);
+  }, [ensureAudioActivated, exitAmbientMode, handleBackAction, handleNext, handlePrevious, handleTogglePlay, scheduleAmbientIdleTimer]);
 
   const handleSignOut = () => {
     apiRef.current?.invalidate();
@@ -987,7 +1201,7 @@ export function App() {
       : `radial-gradient(circle at 18% 12%, ${rgbToCss(ambientColor, 0.2)} 0%, rgba(8,10,12,0.94) 55%)`;
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${ambientMode ? 'ambient-active' : ''}`}>
       <div className="ambient-backdrop" style={{ background: ambientBg }} />
       <div className="ambient-vignette" />
 
@@ -1070,6 +1284,12 @@ export function App() {
               devices={devices}
               queue={queue}
               isLiked={currentLiked}
+              lyrics={lyrics}
+              lyricsLoading={lyricsLoading}
+              ambientMode={ambientMode}
+              onEnterAmbient={enterAmbientMode}
+              onExitAmbient={exitAmbientMode}
+              onDrawerOpenChange={setNpDrawerOpen}
               onTogglePlay={() => void handleTogglePlay()}
               onPrevious={() => void handlePrevious()}
               onNext={() => void handleNext()}

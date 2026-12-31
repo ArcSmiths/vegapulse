@@ -31,6 +31,9 @@ jobs:
           npm --prefix vega-local-server run build:js
           npm --prefix vega-local-server test
 
+      - name: LocalHttpServer C++17 (ASan + UBSan)
+        run: npm --prefix vega-local-server run test:native
+
       - name: Vega app typecheck and test
         run: |
           npm --prefix vega-app ci

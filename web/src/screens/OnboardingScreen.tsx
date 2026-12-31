@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Laptop, Music2, Play, RefreshCw, ShieldCheck, Tv } from 'lucide-react';
+import { DashboardQrSvg } from '../components/DashboardQrSvg';
 import {
   SPOTIFY_REDIRECT_URI,
   loadSavedClientId,
@@ -140,16 +141,25 @@ export function OnboardingScreen({
             2. With your Fire TV Stick connected via VDA, run <span className="code-chip" style={{ padding: '2px 7px', fontSize: 13 }}>npm run pair</span> on your Mac and enter this single-use PIN:
           </p>
 
-          <div className="pin-display" aria-label={`Pairing PIN ${displayPin}`} style={{ gap: 10 }}>
-            {displayPin.split('').map((digit, index) => (
-              <div key={index} className="pin-digit" style={{ width: 62, height: 76, fontSize: 34 }}>
-                {digit}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 18, marginTop: 18 }}>
+            <div style={{ minWidth: 0 }}>
+              <div className="pin-display" aria-label={`Pairing PIN ${displayPin}`} style={{ gap: 10, margin: '0 0 12px 0' }}>
+                {displayPin.split('').map((digit, index) => (
+                  <div key={index} className="pin-digit" style={{ width: 58, height: 72, fontSize: 32 }}>
+                    {digit}
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-
-          <div style={{ fontSize: 14, color: 'var(--text-muted)' }}>
-            Sent over authenticated VDA loopback tunnel (127.0.0.1:{pairing.port}). {expiresLabel}.
+              <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                Sent over VDA loopback (127.0.0.1:{pairing.port}). {expiresLabel}.
+              </div>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <DashboardQrSvg size={98} />
+              <span style={{ fontSize: 11, color: 'var(--text-muted)', textAlign: 'center' }}>
+                Spotify Dashboard
+              </span>
+            </div>
           </div>
         </section>
 

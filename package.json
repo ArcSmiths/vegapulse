@@ -1,6 +1,6 @@
 {
   "name": "vegapulse",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Unofficial open-source 10-foot Spotify Web Playback and Connect TV client for Amazon Vega OS (Fire TV Stick 4K)",
   "license": "MIT",

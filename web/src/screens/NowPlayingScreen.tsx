@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlignLeft,
   Disc3,
   Heart,
   ListMusic,
@@ -10,10 +11,14 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  Sparkles,
   Speaker,
 } from 'lucide-react';
+import { findActiveLyricIndex, type TrackLyrics } from '../spotify/lyrics';
 import type { PlaybackState, SpotifyDevice, SpotifyTrack } from '../spotify/types';
 import { formatDuration } from '../utils/ambientColor';
+
+export type NowPlayingDrawer = 'none' | 'devices' | 'queue' | 'lyrics';
 
 interface NowPlayingScreenProps {
   playback: PlaybackState | null;
@@ -21,6 +26,12 @@ interface NowPlayingScreenProps {
   devices: SpotifyDevice[];
   queue: SpotifyTrack[];
   isLiked: boolean;
+  lyrics: TrackLyrics | null;
+  lyricsLoading: boolean;
+  ambientMode: boolean;
+  onEnterAmbient: () => void;
+  onExitAmbient: () => void;
+  onDrawerOpenChange?: (open: boolean) => void;
   onTogglePlay: () => void;
   onPrevious: () => void;
   onNext: () => void;
@@ -39,6 +50,12 @@ export function NowPlayingScreen({
   devices,
   queue,
   isLiked,
+  lyrics,
+  lyricsLoading,
+  ambientMode,
+  onEnterAmbient,
+  onExitAmbient,
+  onDrawerOpenChange,
   onTogglePlay,
   onPrevious,
   onNext,
@@ -50,7 +67,24 @@ export function NowPlayingScreen({
   onRefreshConnect,
   onPlayTrack,
 }: NowPlayingScreenProps) {
-  const [drawer, setDrawer] = useState<'none' | 'devices' | 'queue'>('none');
+  const [drawer, setDrawer] = useState<NowPlayingDrawer>('none');
+  const activeLyricRef = useRef<HTMLDivElement | null>(null);
+
+  const syncedLines = lyrics?.synced ?? [];
+  const activeLyricIdx = useMemo(
+    () => findActiveLyricIndex(syncedLines, displayPositionMs),
+    [displayPositionMs, syncedLines],
+  );
+
+  useEffect(() => {
+    if (drawer === 'lyrics' && activeLyricIdx >= 0 && activeLyricRef.current) {
+      activeLyricRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    }
+  }, [activeLyricIdx, drawer]);
+
+  useEffect(() => {
+    onDrawerOpenChange?.(drawer !== 'none');
+  }, [drawer, onDrawerOpenChange]);
 
   if (!playback?.track) {
     return (
@@ -73,13 +107,69 @@ export function NowPlayingScreen({
   const duration = playback.durationMs || track.duration_ms || 1;
   const progressPct = Math.min(100, Math.max(0, (displayPositionMs / duration) * 100));
 
-  const toggleDrawer = (target: 'devices' | 'queue') => {
+  const toggleDrawer = (target: 'devices' | 'queue' | 'lyrics') => {
     setDrawer((prev) => {
       const next = prev === target ? 'none' : target;
-      if (next !== 'none') onRefreshConnect();
+      if (next === 'devices' || next === 'queue') onRefreshConnect();
       return next;
     });
   };
+
+  if (ambientMode) {
+    const currentLine = activeLyricIdx >= 0 ? syncedLines[activeLyricIdx] : null;
+    const nextLine =
+      activeLyricIdx >= 0 && activeLyricIdx + 1 < syncedLines.length
+        ? syncedLines[activeLyricIdx + 1]
+        : null;
+
+    return (
+      <div
+        className="ambient-screensaver"
+        role="dialog"
+        aria-label="Living-room ambient display"
+        onClick={onExitAmbient}
+      >
+        <div className="ambient-drift-stage">
+          <div className="ambient-art-frame">
+            {artUrl ? (
+              <img src={artUrl} alt="" className="np-art" />
+            ) : (
+              <Disc3 size={140} color="var(--text-muted)" />
+            )}
+          </div>
+
+          <div className="ambient-meta">
+            <div className="screen-eyebrow" style={{ marginBottom: 14 }}>
+              {playback.device ? `Playing on ${playback.device.name}` : 'Now Playing'}
+            </div>
+            <h1 className="ambient-title">{track.name}</h1>
+            <p className="ambient-artist">
+              {artistNames}
+              {albumName ? `  /  ${albumName}` : ''}
+            </p>
+
+            {(currentLine || nextLine) && (
+              <div className="ambient-lyric-slot" aria-live="polite">
+                {currentLine && <div className="ambient-lyric-current">{currentLine.text}</div>}
+                {nextLine && <div className="ambient-lyric-next">{nextLine.text}</div>}
+              </div>
+            )}
+
+            <div className="ambient-progress">
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: `${progressPct}%` }} />
+              </div>
+              <div className="progress-times">
+                <span>{formatDuration(displayPositionMs)}</span>
+                <span>{formatDuration(duration)}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div className="ambient-hint">Press any key to return</div>
+      </div>
+    );
+  }
 
   return (
     <div className="np-layout">
@@ -200,6 +290,24 @@ export function NowPlayingScreen({
           <button
             type="button"
             data-focusable="true"
+            className={drawer === 'lyrics' ? 'btn-active-tint' : 'btn-ghost'}
+            onClick={() => toggleDrawer('lyrics')}
+          >
+            <AlignLeft size={18} />
+            Lyrics
+          </button>
+          <button
+            type="button"
+            data-focusable="true"
+            className="btn-ghost"
+            onClick={onEnterAmbient}
+          >
+            <Sparkles size={18} />
+            Ambient
+          </button>
+          <button
+            type="button"
+            data-focusable="true"
             className={drawer === 'devices' ? 'btn-active-tint' : 'btn-ghost'}
             onClick={() => toggleDrawer('devices')}
           >
@@ -216,6 +324,56 @@ export function NowPlayingScreen({
             Up Next ({queue.length})
           </button>
         </div>
+
+        {drawer === 'lyrics' && (
+          <div
+            className="np-drawer np-lyrics-drawer"
+            aria-label="Synced lyrics"
+            tabIndex={lyrics?.plain && syncedLines.length === 0 ? 0 : undefined}
+            data-focusable={lyrics?.plain && syncedLines.length === 0 ? 'true' : undefined}
+            data-focus-left={lyrics?.plain && syncedLines.length === 0 ? 'nav-now-playing' : undefined}
+            onKeyDown={(e) => {
+              if (!lyrics?.plain || syncedLines.length > 0) return;
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                e.stopPropagation();
+                e.currentTarget.scrollBy?.({
+                  top: e.key === 'ArrowDown' ? 80 : -80,
+                  behavior: 'smooth',
+                });
+              }
+            }}
+          >
+            <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 14, color: 'var(--text-secondary)', letterSpacing: '0.06em', textTransform: 'uppercase' }}>
+              {lyrics?.source === 'demo' ? 'Synced Lyrics (Preview)' : 'Synced Lyrics'}
+            </div>
+            {lyricsLoading ? (
+              <div className="lyric-status">Loading lyrics...</div>
+            ) : lyrics?.instrumental ? (
+              <div className="lyric-status">Instrumental track.</div>
+            ) : syncedLines.length > 0 ? (
+              <div className="lyric-list">
+                {syncedLines.map((line, idx) => {
+                  const state =
+                    idx === activeLyricIdx ? 'active' : idx < activeLyricIdx ? 'past' : 'upcoming';
+                  return (
+                    <div
+                      key={`${line.timeMs}-${idx}`}
+                      ref={idx === activeLyricIdx ? activeLyricRef : null}
+                      className={`lyric-line ${state}`}
+                    >
+                      {line.text}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : lyrics?.plain ? (
+              <div className="lyric-plain">{lyrics.plain}</div>
+            ) : (
+              <div className="lyric-status">Lyrics are not available for this track.</div>
+            )}
+          </div>
+        )}
 
         {drawer === 'devices' && (
           <div className="np-drawer">

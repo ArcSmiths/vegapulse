@@ -12,22 +12,23 @@
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/now-playing.png" alt="VegaPulse Now Playing screen with album-art ambient glow" width="100%" />
+  <img src="docs/screenshots/ambient.png" alt="VegaPulse Living-Room Ambient Mode with synced lyrics" width="100%" />
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/home.png" alt="VegaPulse Home screen with D-pad spatial navigation" width="100%" />
+  <img src="docs/screenshots/now-playing.png" alt="VegaPulse Now Playing screen with synced lyrics drawer" width="49%" />
+  <img src="docs/screenshots/home.png" alt="VegaPulse Home screen with D-pad spatial navigation" width="49%" />
 </p>
 
 *Rendered from Preview Mode using bundled demo metadata.*
 
 ## Features
 
-- **Native Vega OS 2.0 packages:** Prebuilt Release `.vpkg` binaries for `armv7` (`AFTCR001` / `carnival`) and `aarch64`.
+- **Native Vega OS 2.0 packages:** Prebuilt Release `.vpkg` binaries for `armv7` (`AFTCR001` / `carnival`) and `aarch64`, with custom app icon and 1080p splash screen.
 - **Direct Widevine playback:** Registers the Fire TV Stick as a Spotify Connect speaker without Android APKs.
-- **10-foot remote UX:** D-pad spatial navigation, album-art ambient glow, and Fire TV hardware media keys.
-- **No remote password typing:** Pair from your computer via OAuth PKCE over a VDA loopback tunnel, or sign in inside an isolated modal OAuth WebView on TV.
-- **Hardened loopback host:** Embedded C++17 HTTP and private storage TurboModule with per-launch `bridgeToken` authentication and `0700`/`0600` `fsync` persistence.
+- **Living-room polish:** D-pad spatial navigation, album-art ambient glow, synced lyrics (`lrclib.net`), 25s idle Ambient screensaver mode with anti-burn-in drift, and Fire TV remote media keys.
+- **No remote password typing:** Pair from your computer via OAuth PKCE over a VDA loopback tunnel (with QR link to the Spotify Developer Dashboard), or sign in inside an isolated modal OAuth WebView on TV.
+- **Hardened loopback host:** Embedded C++17 HTTP and private storage TurboModule with per-launch `bridgeToken` authentication, `0700`/`0600` `fsync` persistence, and ASan/UBSan native CI.
 
 ## Architecture
 
@@ -49,9 +50,9 @@ flowchart LR
 
 ### Why It Works on Vega OS 2.0
 
-On the 2026 Fire TV Stick 4K (`Kepler 2.0`, `wv`, `Chrome/144`), `com.widevine.alpha` succeeds in top-level documents and same-origin iframes (`http://127.0.0.1:18888`), but fails with `NotSupportedError` inside cross-origin iframes (`https://sdk.scdn.co/embedded/index.html`).
+On the 2026 Fire TV Stick 4K (`Kepler 2.0`, `wv`, `Chrome/144`), `com.widevine.alpha` succeeds in top-level documents and same-origin iframes (`http://127.0.0.1:18888`), but fails with `NotSupportedError` inside cross-origin iframes (`https://sdk.scdn.co/embedded/index.html`). VegaPulse hosts `https://sdk.scdn.co/embedded/index.js` inside a same-origin `/spotify-embed.html` iframe with strict `event.source`, `window.location.origin`, and top-level host bridge guards.
 
-VegaPulse serves a minimal same-origin host page (`/spotify-embed.html`) that loads `https://sdk.scdn.co/embedded/index.js` and speaks Spotify's `SP_MESSAGE` protocol directly via [sameOriginEmbedPlayer.ts](web/src/spotify/sameOriginEmbedPlayer.ts) with strict `event.source` and `window.location.origin` validation. Native bridge injection in [App.tsx](vega-app/src/App.tsx) is locked to top-level non-embed documents. Standard desktop browsers continue to use `https://sdk.scdn.co/spotify-player.js`.
+Read the full write-up: [Running Widevine Spotify Playback on Amazon Vega OS 2.0](docs/engineering-vega-os-widevine.md).
 
 ## Install
 
@@ -103,7 +104,7 @@ npm run pair -- --client-id <YOUR_SPOTIFY_CLIENT_ID>
 
 ```bash
 npm --prefix web ci && npm --prefix web run typecheck && npm --prefix web test
-npm --prefix vega-local-server ci && npm --prefix vega-local-server test
+npm --prefix vega-local-server ci && npm --prefix vega-local-server test && npm --prefix vega-local-server run test:native
 npm --prefix vega-app ci && npx --prefix vega-app tsc --noEmit -p vega-app/tsconfig.json && npm --prefix vega-app test
 
 source ~/vega/env

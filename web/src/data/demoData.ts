@@ -1,3 +1,4 @@
+import type { TrackLyrics } from '../spotify/lyrics';
 import type {
   PlaybackState,
   SpotifyAlbum,
@@ -224,4 +225,25 @@ export const DEMO_PLAYBACK: PlaybackState = {
   device: DEMO_DEVICES[0],
   contextUri: DEMO_PLAYLISTS[0].uri,
   updatedAt: Date.now(),
+};
+
+export const DEMO_LYRICS: Record<string, TrackLyrics> = {
+  trk_1: {
+    instrumental: false,
+    source: 'demo',
+    plain: null,
+    synced: [
+      { timeMs: 0, text: 'Warm glow across the quiet wall' },
+      { timeMs: 14_000, text: 'Low light fading through the late-night hall' },
+      { timeMs: 32_000, text: 'Basslines drifting slow across the floor' },
+      { timeMs: 52_000, text: 'Shadows moving softly by the door' },
+      { timeMs: 70_000, text: 'Holding on to midnight in the amber haze' },
+      { timeMs: 86_000, text: 'Let the needle spin through every quiet phase' },
+      { timeMs: 106_000, text: 'Signal locked and steady through the evening rain' },
+      { timeMs: 128_000, text: 'Every room turns silver with the slow refrain' },
+      { timeMs: 152_000, text: 'Neon humming softly from the avenue' },
+      { timeMs: 178_000, text: 'Every echo landing right back here with you' },
+      { timeMs: 204_000, text: 'Let the city sleep beneath the velvet sky' },
+    ],
+  },
 };

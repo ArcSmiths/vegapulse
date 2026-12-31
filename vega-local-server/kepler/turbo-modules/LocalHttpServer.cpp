@@ -18,6 +18,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#ifndef SOCK_CLOEXEC
+#define SOCK_CLOEXEC 0
+#endif
+
 namespace LocalHttpServerTurboModule {
 namespace {
 
@@ -150,16 +157,27 @@ bool isValidStorageKey(const std::string& key) {
   return true;
 }
 
+std::string resolveStorageDirPath() {
+#ifdef VEGAPULSE_NATIVE_TEST
+  if (const char* overrideDir = std::getenv("VEGAPULSE_TEST_STORAGE_DIR");
+      overrideDir && overrideDir[0] != '\0') {
+    return overrideDir;
+  }
+#endif
+  return kPrivateStorageDir;
+}
+
 std::string ensurePrivateStorageDir() {
+  const std::string dirPath = resolveStorageDirPath();
   struct stat st {};
-  if (lstat(kPrivateStorageDir, &st) != 0) {
+  if (lstat(dirPath.c_str(), &st) != 0) {
     if (errno != ENOENT) {
       return "";
     }
-    if (mkdir(kPrivateStorageDir, 0700) != 0 && errno != EEXIST) {
+    if (mkdir(dirPath.c_str(), 0700) != 0 && errno != EEXIST) {
       return "";
     }
-    if (lstat(kPrivateStorageDir, &st) != 0) {
+    if (lstat(dirPath.c_str(), &st) != 0) {
       return "";
     }
   }
@@ -170,14 +188,14 @@ std::string ensurePrivateStorageDir() {
     return "";
   }
   if ((st.st_mode & 0077) != 0) {
-    if (chmod(kPrivateStorageDir, 0700) != 0) {
+    if (chmod(dirPath.c_str(), 0700) != 0) {
       return "";
     }
   }
-  if (access(kPrivateStorageDir, W_OK | X_OK) != 0) {
+  if (access(dirPath.c_str(), W_OK | X_OK) != 0) {
     return "";
   }
-  return kPrivateStorageDir;
+  return dirPath;
 }
 
 std::string getMimeType(const std::string& filePath) {

@@ -438,4 +438,91 @@ async function clickButton(container: HTMLElement, textMatch: (t: string) => boo
     await clickButton(container, (t) => t === 'Playing');
     expect(container.textContent).toContain('Nothing playing yet');
   });
+
+  it('activates Ambient Mode across 5s polls, restores focus, and rearms after native Back', async () => {
+    vi.useFakeTimers();
+    const accountA: AuthSession = {
+      clientId: 'cid-a',
+      accessToken: 'tok-a',
+      refreshToken: 'ref-a',
+      expiresAt: Date.now() + 600_000,
+      scope: 'streaming',
+    };
+
+    await act(async () => {
+      root.render(<App />);
+    });
+    await act(async () => {
+      window.__onVegaAuthUpdated?.(accountA);
+    });
+    await flushPromises();
+
+    await clickButton(container, (t) => t === 'Playing');
+    await flushPromises();
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    const nextBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Next track"]');
+    expect(nextBtn).not.toBeNull();
+    nextBtn?.focus();
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Next track');
+
+    // Advance 30s across six 5-second polls that return fresh track object identities.
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      await flushPromises(3);
+    }
+
+    expect(container.querySelector('.ambient-screensaver')).not.toBeNull();
+    expect(container.querySelector('.app-shell.ambient-active')).not.toBeNull();
+
+    // Wake via native Fire TV remote Back key.
+    await act(async () => {
+      window.__onVegaMediaKey?.('back');
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(30);
+    });
+
+    expect(container.querySelector('.ambient-screensaver')).toBeNull();
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Next track');
+
+    // Idle timer must be rearmed so Ambient Mode reactivates after another idle cycle.
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      await flushPromises(3);
+    }
+
+    expect(container.querySelector('.ambient-screensaver')).not.toBeNull();
+
+    // Wake via keyboard Back keys must exit Ambient Mode without navigating Home and must rearm.
+    for (const key of ['Escape', 'BrowserBack', 'Backspace']) {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key, cancelable: true }));
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(30);
+      });
+
+      expect(container.querySelector('.ambient-screensaver')).toBeNull();
+      const restoredNext = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Next track"]',
+      );
+      expect(restoredNext).not.toBeNull();
+      expect(document.activeElement?.getAttribute('aria-label')).toBe('Next track');
+
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(5_000);
+        });
+        await flushPromises(3);
+      }
+
+      expect(container.querySelector('.ambient-screensaver')).not.toBeNull();
+    }
+  });
 });

@@ -1099,3 +1099,177 @@ button {
     gap: 28px;
   }
 }
+
+/* Synced Lyrics Drawer */
+.np-lyrics-drawer {
+  max-height: 300px;
+  padding: 22px 26px;
+}
+
+.lyric-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.lyric-line {
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.32;
+  letter-spacing: -0.015em;
+  transform-origin: left center;
+  transition: color 240ms ease, opacity 240ms ease, transform 240ms ease;
+}
+
+.lyric-line.past {
+  color: var(--text-secondary);
+  opacity: 0.42;
+}
+
+.lyric-line.upcoming {
+  color: var(--text-secondary);
+  opacity: 0.68;
+}
+
+.lyric-line.active {
+  color: var(--text-primary);
+  opacity: 1;
+  transform: scale(1.03);
+  text-shadow: 0 0 28px rgba(30, 215, 96, 0.28);
+}
+
+.lyric-plain {
+  white-space: pre-line;
+  font-size: 18px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.lyric-status {
+  font-size: 16px;
+  color: var(--text-muted);
+}
+
+/* Living-Room Ambient Screensaver Mode */
+@keyframes ambient-drift {
+  0% {
+    transform: translate3d(-12px, -8px, 0);
+  }
+  50% {
+    transform: translate3d(12px, 8px, 0);
+  }
+  100% {
+    transform: translate3d(-12px, -8px, 0);
+  }
+}
+
+.app-shell.ambient-active .sidebar-rail {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.app-shell.ambient-active .main-viewport {
+  z-index: 40;
+}
+
+.ambient-screensaver {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 72px 110px;
+  background: radial-gradient(circle at 28% 42%, rgba(30, 215, 96, 0.22) 0%, rgba(8, 10, 12, 0.96) 62%);
+  backdrop-filter: blur(28px);
+  cursor: pointer;
+}
+
+.ambient-drift-stage {
+  display: grid;
+  grid-template-columns: 440px minmax(0, 1fr);
+  gap: 72px;
+  align-items: center;
+  width: 100%;
+  max-width: 1460px;
+  animation: ambient-drift 28s ease-in-out infinite;
+}
+
+.ambient-art-frame {
+  width: 440px;
+  height: 440px;
+  border-radius: 30px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 46px 110px rgba(0, 0, 0, 0.82);
+  background: #12171d;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ambient-meta {
+  min-width: 0;
+}
+
+.ambient-title {
+  margin: 0;
+  font-size: 72px;
+  font-weight: 800;
+  letter-spacing: -0.036em;
+  line-height: 1.04;
+}
+
+.ambient-artist {
+  margin: 16px 0 0 0;
+  font-size: 28px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.ambient-lyric-slot {
+  margin-top: 40px;
+  min-height: 92px;
+}
+
+.ambient-lyric-current {
+  font-size: 36px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  text-shadow: 0 0 36px rgba(30, 215, 96, 0.3);
+}
+
+.ambient-lyric-next {
+  margin-top: 10px;
+  font-size: 24px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  opacity: 0.52;
+}
+
+.ambient-progress {
+  margin-top: 44px;
+  max-width: 680px;
+}
+
+.ambient-hint {
+  position: fixed;
+  bottom: 34px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  opacity: 0.72;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ambient-drift-stage {
+    animation: none;
+  }
+}

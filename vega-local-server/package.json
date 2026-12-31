@@ -12,6 +12,7 @@
     "kepler-codegen": "keplerscript-turbomodule-api codegen src/turbo-modules/LocalHttpServer.ts -o kepler/turbo-modules/ --new -s LocalHttpServerTurboModule && npm-run-all clean-codegen-backups",
 	  "clean-codegen-backups": "rm -rf kepler/turbo-modules/LocalHttpServer.cpp.bak kepler/turbo-modules/LocalHttpServer.h.bak",
     "test": "jest --colors",
+    "test:native": "bash test/native/run-asan.sh",
     "lint": "eslint src test --ext .ts,.tsx",
     "lint:fix": "eslint src test --ext .ts,.tsx --fix",
     "build:js": "tsc -p tsconfig.json",

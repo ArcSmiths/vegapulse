@@ -1,5 +1,6 @@
 #include "LocalHttpServer.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
@@ -10,10 +11,14 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
+#include <iterator>
 #include <netinet/in.h>
+#include <optional>
 #include <poll.h>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -23,6 +28,12 @@
 #endif
 #ifndef SOCK_CLOEXEC
 #define SOCK_CLOEXEC 0
+#endif
+#ifndef VEGA_LOCAL_SERVER_STORAGE_DIR
+#define VEGA_LOCAL_SERVER_STORAGE_DIR "/data/vegapulse"
+#endif
+#ifndef VEGA_LOCAL_SERVER_APPSTORE_EDITION
+#define VEGA_LOCAL_SERVER_APPSTORE_EDITION 0
 #endif
 
 namespace LocalHttpServerTurboModule {
@@ -36,7 +47,10 @@ constexpr int kMaxConcurrentWorkers = 8;
 constexpr int kMaxNestingDepth = 16;
 constexpr int kPinTtlSeconds = 600;
 constexpr int kRequestDeadlineSeconds = 5;
-constexpr const char* kPrivateStorageDir = "/data/vegapulse";
+constexpr std::string_view kEmbedAssetName = "spotify-embed.html";
+constexpr const char* kPrivateStorageDir = VEGA_LOCAL_SERVER_STORAGE_DIR;
+static_assert(kPrivateStorageDir[0] == '/',
+              "VEGA_LOCAL_SERVER_STORAGE_DIR must be an absolute path");
 
 std::string jsonEscape(const std::string& input) {
   std::string out;
@@ -301,12 +315,255 @@ bool parseHex4(const std::string& s, size_t pos, uint32_t& out) {
   return true;
 }
 
+bool hasControlCharacter(const std::string& value) {
+  for (unsigned char c : value) {
+    if (c < 0x20 || c == 0x7F) return true;
+  }
+  return false;
+}
+
+// Matches String.prototype.trim(), so the app host never discards a value after the PIN is consumed.
+bool isBlank(std::string_view text) {
+  static constexpr std::string_view kSpaces[] = {
+      u8" ",      u8"\u00A0", u8"\u1680", u8"\u2000", u8"\u2001", u8"\u2002", u8"\u2003",
+      u8"\u2004", u8"\u2005", u8"\u2006", u8"\u2007", u8"\u2008", u8"\u2009", u8"\u200A",
+      u8"\u2028", u8"\u2029", u8"\u202F", u8"\u205F", u8"\u3000", u8"\uFEFF"};
+  while (!text.empty()) {
+    const auto* space = std::find_if(std::begin(kSpaces), std::end(kSpaces), [&](std::string_view candidate) {
+      return text.substr(0, candidate.size()) == candidate;
+    });
+    if (space == std::end(kSpaces)) return false;
+    text.remove_prefix(space->size());
+  }
+  return true;
+}
+
+bool isAsciiDigit(char c) {
+  return c >= '0' && c <= '9';
+}
+
+bool isHostLabelChar(char c) {
+  return isAsciiDigit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
+}
+
+// inet_pton(AF_INET) accepts leading zeros on some platforms, which browsers read as octal.
+bool isIpv4Literal(std::string_view text) {
+  for (int octet = 0; octet < 4; octet++) {
+    const size_t length = octet == 3 ? text.size() : text.find('.');
+    if (length == 0 || length == std::string_view::npos || length > 3) return false;
+    int value = 0;
+    for (char c : text.substr(0, length)) {
+      if (!isAsciiDigit(c)) return false;
+      value = value * 10 + (c - '0');
+    }
+    if (value > 255 || (length > 1 && text[0] == '0')) return false;
+    text.remove_prefix(octet == 3 ? length : length + 1);
+  }
+  return true;
+}
+
+bool isIpv6Literal(const std::string& text) {
+  struct in6_addr addr {};
+  if (!std::all_of(text.begin(), text.end(), [](char c) { return isHexDigit(c) || c == ':' || c == '.'; }) ||
+      inet_pton(AF_INET6, text.c_str(), &addr) != 1) {
+    return false;
+  }
+  return text.find('.') == std::string::npos ||
+         isIpv4Literal(std::string_view(text).substr(text.rfind(':') + 1));
+}
+
+// Browsers parse a host whose last label is numeric as an IPv4 address.
+bool isNumericLabel(std::string_view label) {
+  if (label.size() >= 2 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X')) {
+    return std::all_of(label.begin() + 2, label.end(), isHexDigit);
+  }
+  return std::all_of(label.begin(), label.end(), isAsciiDigit);
+}
+
+int punycodeDigit(char c) {
+  if (c >= 'a' && c <= 'z') return c - 'a';
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (isAsciiDigit(c)) return c - '0' + 26;
+  return -1;
+}
+
+bool isDecodedHostCodePoint(uint32_t cp) {
+  if (cp < 0xA0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+  std::string utf8;
+  appendUtf8(utf8, cp);
+  return !isBlank(utf8);
+}
+
+// RFC 3492 section 6.2 decoder for the text after "xn--". Every decoded code point is non-ASCII, and the literal
+// ASCII ones are already limited to isHostLabelChar, so only validity and length are tracked, not positions.
+bool isValidPunycodeLabel(std::string_view encoded) {
+  constexpr uint32_t kMaxInt = INT32_MAX;
+  const size_t delimiter = encoded.rfind('-');
+  uint32_t length = delimiter == std::string_view::npos ? 0 : static_cast<uint32_t>(delimiter);
+  size_t pos = length > 0 ? length + 1 : 0;
+  if (pos >= encoded.size()) return false;
+
+  uint32_t codePoint = 128;
+  uint32_t index = 0;
+  uint32_t bias = 72;
+  while (pos < encoded.size()) {
+    const uint32_t previousIndex = index;
+    uint32_t weight = 1;
+    for (uint32_t k = 36;; k += 36) {
+      const int parsed = pos < encoded.size() ? punycodeDigit(encoded[pos++]) : -1;
+      if (parsed < 0) return false;
+      const uint32_t digit = static_cast<uint32_t>(parsed);
+      if (digit > (kMaxInt - index) / weight) return false;
+      index += digit * weight;
+      const uint32_t threshold = k <= bias ? 1 : std::min<uint32_t>(k - bias, 26);
+      if (digit < threshold) break;
+      if (weight > kMaxInt / (36 - threshold)) return false;
+      weight *= 36 - threshold;
+    }
+
+    length++;
+    uint32_t delta = (index - previousIndex) / (previousIndex == 0 ? 700 : 2);
+    delta += delta / length;
+    bias = 0;
+    for (; delta > 455; bias += 36) delta /= 35;
+    bias += 36 * delta / (delta + 38);
+
+    if (index / length > kMaxInt - codePoint) return false;
+    codePoint += index / length;
+    if (!isDecodedHostCodePoint(codePoint)) return false;
+    index = index % length + 1;
+  }
+  return true;
+}
+
+bool isHostLabel(std::string_view label) {
+  if (label.empty() || !std::all_of(label.begin(), label.end(), isHostLabelChar)) return false;
+  return toLowerAscii(std::string(label.substr(0, 4))) != "xn--" || isValidPunycodeLabel(label.substr(4));
+}
+
+bool isHostName(std::string_view host) {
+  std::string_view rest = host;
+  if (!rest.empty() && rest.back() == '.') rest.remove_suffix(1);
+  while (true) {
+    const size_t dot = rest.find('.');
+    const std::string_view label = rest.substr(0, dot);
+    if (!isHostLabel(label)) return false;
+    if (dot == std::string_view::npos) return !isNumericLabel(label) || isIpv4Literal(host);
+    rest.remove_prefix(dot + 1);
+  }
+}
+
+bool isPortNumber(const std::string& port) {
+  if (port.empty() || port.size() > 5 || !std::all_of(port.begin(), port.end(), isAsciiDigit)) return false;
+  const int value = std::stoi(port);
+  return value > 0 && value <= 65535;
+}
+
+// Accepts http(s)://host[:port][/path]. Keep in step with isServerUrl in the VegaPulse app host.
+bool isServerUrl(const std::string& url) {
+  size_t authorityStart = 0;
+  if (url.rfind("http://", 0) == 0) {
+    authorityStart = 7;
+  } else if (url.rfind("https://", 0) == 0) {
+    authorityStart = 8;
+  } else {
+    return false;
+  }
+  if (hasControlCharacter(url) || url.find_first_of(" \\?#") != std::string::npos) {
+    return false;
+  }
+  const std::string authority = url.substr(authorityStart, url.find('/', authorityStart) - authorityStart);
+
+  size_t hostEnd = 0;
+  if (!authority.empty() && authority[0] == '[') {
+    const size_t close = authority.find(']');
+    if (close == std::string::npos || !isIpv6Literal(authority.substr(1, close - 1))) return false;
+    hostEnd = close + 1;
+  } else {
+    hostEnd = std::min(authority.find(':'), authority.size());
+    if (!isHostName(authority.substr(0, hostEnd))) return false;
+  }
+  return hostEnd == authority.size() ||
+         (authority[hostEnd] == ':' && isPortNumber(authority.substr(hostEnd + 1)));
+}
+
+enum class AuthFieldType {
+  kNonBlankString,
+  kPrintableString,
+  kServerUrl,
+  kPositiveNumber,
+  kForbidden,
+};
+
+struct AuthField {
+  std::string_view name;
+  AuthFieldType type;
+  bool required;
+};
+
+struct ProviderAuthSchema {
+  std::string_view id;
+  const AuthField* fields;
+  size_t fieldCount;
+};
+
+#if !VEGA_LOCAL_SERVER_APPSTORE_EDITION
+constexpr AuthField kSpotifyFields[] = {
+    {"clientId", AuthFieldType::kNonBlankString, true},
+    {"accessToken", AuthFieldType::kNonBlankString, true},
+    {"refreshToken", AuthFieldType::kNonBlankString, true},
+    {"expiresAt", AuthFieldType::kPositiveNumber, true},
+};
+constexpr AuthField kAppleFields[] = {
+    {"developerToken", AuthFieldType::kNonBlankString, true},
+    {"musicUserToken", AuthFieldType::kNonBlankString, true},
+    {"storefront", AuthFieldType::kPrintableString, false},
+    {"expiresAt", AuthFieldType::kPositiveNumber, false},
+};
+#endif
+constexpr AuthField kJellyfinFields[] = {
+    {"serverUrl", AuthFieldType::kServerUrl, true},
+    {"accessToken", AuthFieldType::kNonBlankString, true},
+    {"userId", AuthFieldType::kNonBlankString, true},
+    {"deviceId", AuthFieldType::kNonBlankString, true},
+    {"password", AuthFieldType::kForbidden, false},
+};
+constexpr AuthField kSubsonicFields[] = {
+    {"serverUrl", AuthFieldType::kServerUrl, true},
+    {"username", AuthFieldType::kNonBlankString, true},
+    {"password", AuthFieldType::kNonBlankString, true},
+};
+
+// The Appstore edition omits these schemas, so handlePairRequest rejects both providers before it reads the PIN.
+constexpr std::string_view kSpotifyProviderId = "spotify";
+constexpr ProviderAuthSchema kProviderAuthSchemas[] = {
+#if !VEGA_LOCAL_SERVER_APPSTORE_EDITION
+    {kSpotifyProviderId, kSpotifyFields, std::size(kSpotifyFields)},
+    {"apple", kAppleFields, std::size(kAppleFields)},
+#endif
+    {"jellyfin", kJellyfinFields, std::size(kJellyfinFields)},
+    {"subsonic", kSubsonicFields, std::size(kSubsonicFields)},
+};
+
+const ProviderAuthSchema* findProviderAuthSchema(std::string_view provider) {
+  for (const ProviderAuthSchema& schema : kProviderAuthSchemas) {
+    if (schema.id == provider) return &schema;
+  }
+  return nullptr;
+}
+
+struct PairRequest {
+  std::string pin;
+  std::optional<std::string> provider;
+  std::string authSlice;
+};
+
 // Strict bounded JSON parser owning its input string (no dangling references).
 class MiniJsonParser {
 public:
   explicit MiniJsonParser(std::string s) : s_(std::move(s)) {}
 
-  bool parseTopLevelPair(std::string& outPin, std::string& outAuthSlice) {
+  bool parseTopLevelPair(PairRequest& out) {
     pos_ = 0;
     std::set<std::string> seen;
     skipWs();
@@ -328,11 +585,16 @@ public:
         MiniJsonParser sub(s_.substr(valStart, valEnd - valStart));
         std::string parsedPin;
         if (!sub.parseString(parsedPin) || !sub.atEnd()) return false;
-        outPin = std::move(parsedPin);
+        out.pin = std::move(parsedPin);
+      } else if (key == "provider") {
+        MiniJsonParser sub(s_.substr(valStart, valEnd - valStart));
+        std::string parsedProvider;
+        if (!sub.parseString(parsedProvider) || !sub.atEnd()) return false;
+        out.provider = std::move(parsedProvider);
       } else if (key == "auth") {
         std::string slice = s_.substr(valStart, valEnd - valStart);
         if (slice.empty() || slice[0] != '{') return false;
-        outAuthSlice = std::move(slice);
+        out.authSlice = std::move(slice);
       }
       skipWs();
       if (consume('}')) break;
@@ -341,13 +603,9 @@ public:
     return atEnd();
   }
 
-  bool validateAuthObject() {
+  bool validateProviderAuthObject(const ProviderAuthSchema& schema) {
     pos_ = 0;
-    std::set<std::string> seen;
-    bool hasClientId = false;
-    bool hasAccessToken = false;
-    bool hasRefreshToken = false;
-    bool hasExpiresAt = false;
+    std::set<std::string, std::less<>> seen;
     skipWs();
     if (!consume('{')) return false;
     skipWs();
@@ -363,28 +621,23 @@ public:
       size_t valStart = pos_;
       if (!skipValue(1)) return false;
       size_t valEnd = pos_;
-      std::string raw = trimAscii(s_.substr(valStart, valEnd - valStart));
-      if (key == "clientId" || key == "accessToken" || key == "refreshToken") {
-        MiniJsonParser sub(raw);
-        std::string val;
-        if (!sub.parseString(val) || !sub.atEnd() || val.empty()) return false;
-        if (key == "clientId") hasClientId = true;
-        if (key == "accessToken") hasAccessToken = true;
-        if (key == "refreshToken") hasRefreshToken = true;
-      } else if (key == "expiresAt") {
-        if (raw.empty() || (!std::isdigit(static_cast<unsigned char>(raw[0])))) return false;
-        char* endPtr = nullptr;
-        double ts = std::strtod(raw.c_str(), &endPtr);
-        if (endPtr != raw.c_str() + raw.size() || !std::isfinite(ts) || ts <= 0.0) {
+      for (size_t i = 0; i < schema.fieldCount; i++) {
+        const AuthField& field = schema.fields[i];
+        if (key == field.name &&
+            !isValidAuthFieldValue(field.type, s_.substr(valStart, valEnd - valStart))) {
           return false;
         }
-        hasExpiresAt = true;
       }
       skipWs();
       if (consume('}')) break;
       if (!consume(',')) return false;
     }
-    return atEnd() && hasClientId && hasAccessToken && hasRefreshToken && hasExpiresAt;
+    if (!atEnd()) return false;
+    for (size_t i = 0; i < schema.fieldCount; i++) {
+      const AuthField& field = schema.fields[i];
+      if (field.required && seen.find(field.name) == seen.end()) return false;
+    }
+    return true;
   }
 
   bool isValidJson() {
@@ -394,6 +647,27 @@ public:
   }
 
 private:
+  static bool isValidAuthFieldValue(AuthFieldType type, const std::string& raw) {
+    if (type == AuthFieldType::kForbidden) return false;
+    if (type == AuthFieldType::kPositiveNumber) {
+      if (raw.empty() || !std::isdigit(static_cast<unsigned char>(raw[0]))) return false;
+      char* endPtr = nullptr;
+      double number = std::strtod(raw.c_str(), &endPtr);
+      return endPtr == raw.c_str() + raw.size() && std::isfinite(number) && number > 0.0;
+    }
+    MiniJsonParser sub(raw);
+    std::string value;
+    if (!sub.parseString(value) || !sub.atEnd()) return false;
+    switch (type) {
+      case AuthFieldType::kNonBlankString: return !isBlank(value) && !hasControlCharacter(value);
+      case AuthFieldType::kPrintableString: return !hasControlCharacter(value);
+      case AuthFieldType::kServerUrl: return isServerUrl(value);
+      case AuthFieldType::kPositiveNumber:
+      case AuthFieldType::kForbidden: break;
+    }
+    return false;
+  }
+
   char peek() const { return pos_ < s_.size() ? s_[pos_] : '\0'; }
   void skipWs() {
     while (pos_ < s_.size()) {
@@ -701,6 +975,14 @@ bool isRegularFile(const std::string& path) {
   struct stat st {};
   if (stat(path.c_str(), &st) != 0) return false;
   return S_ISREG(st.st_mode);
+}
+
+// Returns the canonical path of a regular file under rootPrefix, or "" if it is missing or escapes the root.
+std::string resolveContainedFile(const std::string& rootPrefix, const std::string& candidate) {
+  char buf[PATH_MAX] = {0};
+  if (realpath(candidate.c_str(), buf) == nullptr) return "";
+  std::string resolved(buf);
+  return resolved.rfind(rootPrefix, 0) == 0 && isRegularFile(resolved) ? resolved : "";
 }
 
 std::string readFileBytes(const std::string& path, bool& ok) {
@@ -1124,17 +1406,24 @@ bool LocalHttpServer::handlePairRequest(const std::string& headersLower, const s
                                         int& statusOut, std::string& responseBodyOut) {
   auto headerPins = findHeaderValues(headersLower, "x-pairing-pin");
   std::string headerPin = headerPins.empty() ? "" : headerPins[0];
-  std::string bodyPin;
-  std::string authSlice;
+  PairRequest request;
 
   MiniJsonParser parser(body);
-  if (!parser.parseTopLevelPair(bodyPin, authSlice)) {
+  if (!parser.parseTopLevelPair(request)) {
     statusOut = 400;
     responseBodyOut = R"({"ok":false,"error":"Invalid JSON payload"})";
     return false;
   }
 
-  std::string providedPin = !headerPin.empty() ? headerPin : bodyPin;
+  const ProviderAuthSchema* schema =
+      findProviderAuthSchema(request.provider ? std::string_view(*request.provider) : kSpotifyProviderId);
+  if (schema == nullptr) {
+    statusOut = 400;
+    responseBodyOut = R"({"ok":false,"error":"Unsupported provider"})";
+    return false;
+  }
+
+  std::string providedPin = !headerPin.empty() ? headerPin : request.pin;
 
   {
     std::lock_guard<std::mutex> lock(stateMutex_);
@@ -1163,12 +1452,17 @@ bool LocalHttpServer::handlePairRequest(const std::string& headersLower, const s
     }
   }
 
-  MiniJsonParser authParser(authSlice);
-  if (authSlice.empty() || !authParser.validateAuthObject()) {
+  MiniJsonParser authParser(request.authSlice);
+  if (request.authSlice.empty() || !authParser.validateProviderAuthObject(*schema)) {
     statusOut = 400;
     responseBodyOut = R"({"ok":false,"error":"Missing or invalid auth fields"})";
     return false;
   }
+
+  std::string pairedAuthJson =
+      schema->id == kSpotifyProviderId
+          ? request.authSlice
+          : std::string("{\"provider\":\"").append(schema->id) + "\",\"auth\":" + request.authSlice + "}";
 
   {
     std::lock_guard<std::mutex> lock(stateMutex_);
@@ -1177,7 +1471,7 @@ bool LocalHttpServer::handlePairRequest(const std::string& headersLower, const s
       responseBodyOut = R"({"ok":false,"error":"Pairing PIN already consumed"})";
       return false;
     }
-    pairedAuthJson_ = authSlice;
+    pairedAuthJson_ = std::move(pairedAuthJson);
     // Single-use PIN invalidation immediately after accepting credentials.
     pinActive_ = false;
     pairingPin_.clear();
@@ -1317,29 +1611,19 @@ void LocalHttpServer::handleClient(int clientFd, const std::string& resolvedRoot
     decodedPath = "/index.html";
   }
 
-  std::string candidate = resolvedRoot + decodedPath;
-  char fileBuf[PATH_MAX] = {0};
-  std::string resolvedFile;
-  if (realpath(candidate.c_str(), fileBuf) != nullptr) {
-    resolvedFile = fileBuf;
+  const std::string rootPrefix = resolvedRoot.back() == '/' ? resolvedRoot : resolvedRoot + "/";
+  std::string resolvedFile = resolveContainedFile(rootPrefix, resolvedRoot + decodedPath);
+  if (resolvedFile.empty() && !hasExtensionAfterLastSlash(decodedPath)) {
+    resolvedFile = resolveContainedFile(rootPrefix, rootPrefix + "index.html");
   }
 
-  std::string rootPrefix = resolvedRoot.back() == '/' ? resolvedRoot : resolvedRoot + "/";
-  bool insideRoot = !resolvedFile.empty() &&
-                    (resolvedFile == resolvedRoot || resolvedFile.rfind(rootPrefix, 0) == 0);
-
-  if (!insideRoot || !isRegularFile(resolvedFile)) {
-    if (hasExtensionAfterLastSlash(decodedPath)) {
-      sendHttpResponse(clientFd, 404, "Not Found", "text/plain", "Not found", deadline,
-                       method == "HEAD");
-      return;
-    }
-    resolvedFile = rootPrefix + "index.html";
-    if (!isRegularFile(resolvedFile)) {
-      sendHttpResponse(clientFd, 404, "Not Found", "text/plain", "Missing index.html", deadline,
-                       method == "HEAD");
-      return;
-    }
+  // The embed page runs third-party script, so it has exactly one URL and no encoded or doubled-slash aliases.
+  const std::string embedAsset(kEmbedAssetName);
+  const bool isEmbedAlias = resolvedFile == rootPrefix + embedAsset && rawPath != "/" + embedAsset;
+  if (resolvedFile.empty() || isEmbedAlias) {
+    sendHttpResponse(clientFd, 404, "Not Found", "text/plain", "Not found", deadline,
+                     method == "HEAD");
+    return;
   }
 
   bool ok = false;

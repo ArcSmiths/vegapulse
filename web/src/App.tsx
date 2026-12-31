@@ -1,4 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { SourcesScreen } from './screens/SourcesScreen';
+import { RadioProvider } from './providers/radioProvider';
+import { JellyfinProvider } from './providers/jellyfinProvider';
+import { SubsonicProvider } from './providers/subsonicProvider';
+import { AppleMusicProvider } from './providers/appleMusicProvider';
+import {
+  clearProviderConfig,
+  loadProviderConfig,
+  saveProviderConfig,
+  saveActiveProvider,
+  isValidAppleConfig,
+  isValidJellyfinConfig,
+  isValidSubsonicConfig,
+  isValidRadioPrefs,
+} from './providers/storage';
+import {
+  ENABLED_PROVIDERS,
+  IS_APPSTORE_EDITION,
+  PROVIDER_DISPLAY_NAMES,
+  type MusicProviderAdapter,
+  type MusicProviderId,
+  type ProviderCallbacks,
+} from './providers/types';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
 import { SidebarRail } from './components/SidebarRail';
 import {
@@ -25,10 +48,7 @@ import { NowPlayingScreen } from './screens/NowPlayingScreen';
 import { OnboardingScreen } from './screens/OnboardingScreen';
 import { SearchScreen } from './screens/SearchScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
-import {
-  SpotifyApiClient,
-  SpotifySessionInvalidatedError,
-} from './spotify/api';
+import { SpotifyApiClient, SpotifySessionInvalidatedError } from './spotify/api';
 import {
   buildAuthorizeUrl,
   clearAuthSession,
@@ -47,15 +67,8 @@ import {
   saveDeviceName,
   savePendingPkce,
 } from './spotify/auth';
-import {
-  SpotifyPlayerEngine,
-  collectStaticDiagnostics,
-} from './spotify/playerEngine';
-import {
-  clearLyricsCache,
-  fetchTrackLyrics,
-  type TrackLyrics,
-} from './spotify/lyrics';
+import { SpotifyPlayerEngine, collectStaticDiagnostics } from './spotify/playerEngine';
+import { clearLyricsCache, fetchTrackLyrics, type TrackLyrics } from './spotify/lyrics';
 import type {
   AuthSession,
   CollectionRef,
@@ -78,11 +91,53 @@ interface ToastState {
   tone: 'info' | 'ok' | 'error';
 }
 
+type Source = 'none' | 'demo' | MusicProviderId;
+type AdapterId = Exclude<MusicProviderId, 'spotify'>;
+
+function initialSource(session: AuthSession | null): Source {
+  let saved: unknown = window.__VEGA_BRIDGE__?.activeProvider;
+  if (saved == null && !window.ReactNativeWebView?.postMessage) {
+    try {
+      saved = JSON.parse(localStorage.getItem('vegapulse_provider_active_v1') ?? 'null');
+    } catch {
+      return 'none';
+    }
+  }
+  const id = ENABLED_PROVIDERS.find((provider) => provider === saved);
+  if (saved == null || id === 'spotify') {
+    return session && !IS_APPSTORE_EDITION ? 'spotify' : 'none';
+  }
+  return id && (id === 'radio' || loadProviderConfig(id)) ? id : 'none';
+}
+
+function createAdapter(id: AdapterId, callbacks: ProviderCallbacks): MusicProviderAdapter {
+  if (id === 'radio') return new RadioProvider(callbacks);
+  if (id === 'jellyfin') {
+    const config = loadProviderConfig(id);
+    if (config) return new JellyfinProvider(config, callbacks);
+  } else if (id === 'subsonic') {
+    const config = loadProviderConfig(id);
+    if (config) return new SubsonicProvider(config, callbacks);
+  } else if (!IS_APPSTORE_EDITION && id === 'apple') {
+    const config = loadProviderConfig(id);
+    if (config) return new AppleMusicProvider(config, callbacks);
+  }
+  throw new Error('Reconnect this source to start listening.');
+}
+
 export function App() {
-  const [session, setSession] = useState<AuthSession | null>(() => loadAuthSession());
+  const [session, setSession] = useState<AuthSession | null>(() =>
+    IS_APPSTORE_EDITION ? null : loadAuthSession(),
+  );
   const [accountEpoch, setAccountEpoch] = useState(0);
-  const [demoMode, setDemoMode] = useState(false);
+  const [activeSource, setActiveSource] = useState<Source>(() => initialSource(session));
+  const demoMode = activeSource === 'demo';
+  const activeProvider = activeSource === 'none' || activeSource === 'demo' ? null : activeSource;
+  const providerLabel = activeProvider ? PROVIDER_DISPLAY_NAMES[activeProvider] : demoMode ? 'Preview' : '';
+  const adapterRef = useRef<MusicProviderAdapter | null>(null);
+  const [audioLevel, setAudioLevel] = useState(0);
   const [activeSection, setActiveSection] = useState<NavSection>('home');
+  const collectionGenRef = useRef(0);
   const [selectedCollection, setSelectedCollection] = useState<CollectionRef | null>(null);
   const [collectionTracks, setCollectionTracks] = useState<SpotifyTrack[]>([]);
   const [collectionLoading, setCollectionLoading] = useState(false);
@@ -137,9 +192,13 @@ export function App() {
   const toastTimerRef = useRef<number | null>(null);
   const mainRef = useRef<HTMLDivElement | null>(null);
 
-  const isAuthenticated = Boolean(session);
+  const isAuthenticated = activeSource === 'spotify' && Boolean(session);
 
   const resetAccountState = useCallback(() => {
+    setToast(null);
+    setAuthBusy(false);
+    setAuthError(null);
+    setDiagnostics(collectStaticDiagnostics());
     setUser(null);
     setPlaylists([]);
     setAlbums([]);
@@ -168,6 +227,104 @@ export function App() {
     }
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3500);
   }, []);
+
+  const switchToProvider = useCallback(
+    (id: Source, auth?: AuthSession) => {
+      if (id !== 'none' && id !== 'demo' && !ENABLED_PROVIDERS.includes(id)) return;
+      sessionGenRef.current += 1;
+      adapterRef.current?.destroy();
+      adapterRef.current = null;
+      apiRef.current?.invalidate();
+      apiRef.current = null;
+      engineRef.current?.destroy();
+      engineRef.current = null;
+      resetAccountState();
+      if (auth) {
+        sessionRef.current = auth;
+        saveAuthSession(auth);
+        setSession(auth);
+      }
+      if (id !== 'none' && id !== 'demo') saveActiveProvider(id);
+      setActiveSource(id);
+      setAccountEpoch((prev) => prev + 1);
+      setActiveSection('home');
+    },
+    [resetAccountState],
+  );
+
+  const loadProviderHome = useCallback(
+    async (adapter: MusicProviderAdapter) => {
+      try {
+        const data = await adapter.loadHomeData();
+        if (adapterRef.current !== adapter) return;
+        setUser(data.user);
+        setPlaylists(data.playlists);
+        setAlbums(data.albums);
+        setRecentTracks(data.recentTracks);
+        setLikedTracks(data.likedTracks);
+      } catch (err) {
+        if (adapterRef.current === adapter)
+          showToast(err instanceof Error ? err.message : 'Unable to load library', 'error');
+      }
+    },
+    [showToast],
+  );
+
+  useEffect(() => {
+    if (!activeProvider || activeProvider === 'spotify') return;
+    const gen = ++sessionGenRef.current;
+    try {
+      const adapter = createAdapter(activeProvider, {
+        onPlayback: (state) => {
+          if (gen === sessionGenRef.current) setPlayback(state);
+        },
+        onQueue: (tracks) => {
+          if (gen === sessionGenRef.current) setQueue(tracks);
+        },
+        onError: (message) => {
+          if (gen === sessionGenRef.current) showToast(message, 'error');
+        },
+      });
+      adapterRef.current = adapter;
+      void loadProviderHome(adapter);
+      return () => {
+        if (adapterRef.current === adapter) {
+          sessionGenRef.current += 1;
+          adapterRef.current = null;
+          adapter.destroy();
+        }
+      };
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to connect', 'error');
+    }
+  }, [activeProvider, accountEpoch, loadProviderHome, showToast]);
+
+  useEffect(() => {
+    const adapter = adapterRef.current;
+    adapter?.setAnalyserActive(ambientMode);
+    if (!ambientMode || !adapter?.supportsAudioAnalysis) return;
+    let frame = 0;
+    let last = 0;
+    let level = 0;
+    function sample(now: number) {
+      if (!adapter || adapterRef.current !== adapter) return;
+      if (now - last >= 40) {
+        last = now;
+        const value = adapter.getAudioLevel();
+        const raw = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+        level += (raw - level) * (raw > level ? 0.45 : 0.2);
+        if (level < 0.005) level = 0;
+        setAudioLevel(Math.round(level * 100) / 100);
+      }
+      frame = window.requestAnimationFrame(sample);
+    }
+    frame = window.requestAnimationFrame(sample);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      adapter.setAnalyserActive(false);
+      setAudioLevel(0);
+    };
+  }, [ambientMode, activeSource]);
 
   const ensureAudioActivated = useCallback(() => {
     const engine = engineRef.current;
@@ -236,6 +393,7 @@ export function App() {
   // Complete PKCE callback strictly requiring matching state BEFORE inspecting error or code
   const completeOAuthCode = useCallback(
     async (payload: { code?: string; state?: string; error?: string }) => {
+      if (IS_APPSTORE_EDITION) return;
       const pending = loadPendingPkce();
       if (!pending) {
         setAuthError('Missing PKCE session state. Please start sign in again.');
@@ -272,42 +430,43 @@ export function App() {
         });
         if (gen !== sessionGenRef.current) return;
         clearPendingPkce();
-        apiRef.current?.invalidate();
-        apiRef.current = null;
-        sessionGenRef.current += 1;
-        resetAccountState();
-        sessionRef.current = nextSession;
-        saveAuthSession(nextSession);
-        setDemoMode(false);
-        setSession(nextSession);
-        setAccountEpoch((prev) => prev + 1);
-        setActiveSection('home');
+        switchToProvider('spotify', nextSession);
         showToast('Paired with Spotify', 'ok');
       } catch (err) {
+        if (gen !== sessionGenRef.current) return;
         const msg = err instanceof Error ? err.message : 'Failed to exchange Spotify token';
         setAuthError(msg);
       } finally {
-        setAuthBusy(false);
+        if (gen === sessionGenRef.current) setAuthBusy(false);
       }
     },
-    [resetAccountState, showToast],
+    [switchToProvider, showToast],
   );
 
   useEffect(() => {
     postBridgeMessage('READY');
 
-    const probeEngine = new SpotifyPlayerEngine(deviceNameRef.current, {
-      getAccessToken: () => Promise.reject(new Error('Not signed in')),
-      onDiagnostics: (nextDiag) => setDiagnostics(nextDiag),
-      onLocalState: () => {},
-    });
-    void probeEngine.runProbeOnly();
+    window.__onVegaProviderPaired = (payload) => {
+      if (!payload || !ENABLED_PROVIDERS.includes(payload.provider)) return;
+      const { provider, auth } = payload;
+      if (provider === 'spotify' && isValidAuthPayload(auth)) {
+        switchToProvider(provider, auth);
+      } else {
+        if (provider === 'apple' && isValidAppleConfig(auth)) saveProviderConfig(provider, auth);
+        else if (provider === 'jellyfin' && isValidJellyfinConfig(auth)) saveProviderConfig(provider, auth);
+        else if (provider === 'subsonic' && isValidSubsonicConfig(auth)) saveProviderConfig(provider, auth);
+        else if (provider === 'radio' && isValidRadioPrefs(auth)) saveProviderConfig(provider, auth);
+        else return;
+        switchToProvider(provider);
+      }
+      setPairing((prev) => ({ ...prev, pin: null, expiresAtMs: null }));
+    };
 
     const params = new URLSearchParams(window.location.search);
     const code = params.get('code');
     const state = params.get('state');
     const error = params.get('error');
-    if (code || error) {
+    if (!IS_APPSTORE_EDITION && (code || error)) {
       window.history.replaceState({}, document.title, window.location.pathname);
       void completeOAuthCode({
         code: code ?? undefined,
@@ -317,21 +476,12 @@ export function App() {
     }
 
     window.__onSpotifyOAuthCallback = (payload) => {
-      void completeOAuthCode(payload);
+      if (!IS_APPSTORE_EDITION) void completeOAuthCode(payload);
     };
 
     window.__onVegaAuthUpdated = (nextAuth) => {
-      if (isValidAuthPayload(nextAuth)) {
-        apiRef.current?.invalidate();
-        apiRef.current = null;
-        sessionGenRef.current += 1;
-        resetAccountState();
-        sessionRef.current = nextAuth;
-        saveAuthSession(nextAuth);
-        setDemoMode(false);
-        setSession(nextAuth);
-        setAccountEpoch((prev) => prev + 1);
-        setActiveSection('home');
+      if (!IS_APPSTORE_EDITION && isValidAuthPayload(nextAuth)) {
+        switchToProvider('spotify', nextAuth);
         setPairing((prev) => ({ ...prev, pin: null, expiresAtMs: null }));
         showToast('Spotify paired from companion device', 'ok');
       }
@@ -350,24 +500,19 @@ export function App() {
     };
 
     return () => {
-      probeEngine.destroy();
+      delete window.__onVegaProviderPaired;
       delete window.__onSpotifyOAuthCallback;
       delete window.__onVegaAuthUpdated;
       delete window.__onVegaPairingUpdated;
       delete window.__onVegaHostError;
     };
-  }, [completeOAuthCode, resetAccountState, showToast]);
+  }, [completeOAuthCode, switchToProvider, showToast]);
 
   // Initialize Spotify API client & Web Playback SDK when authenticated or account epoch changes
   useEffect(() => {
+    if (IS_APPSTORE_EDITION) return;
     const activeSession = sessionRef.current;
-    if (!isAuthenticated || !activeSession || demoMode) {
-      apiRef.current?.invalidate();
-      apiRef.current = null;
-      if (engineRef.current) {
-        engineRef.current.destroy();
-        engineRef.current = null;
-      }
+    if (!isAuthenticated || !activeSession) {
       audioActivatedRef.current = false;
       audioActivatingRef.current = false;
       return;
@@ -422,9 +567,7 @@ export function App() {
             setPlayback(remote);
           } else {
             const localId = engineRef.current?.getDeviceId();
-            setPlayback((prev) =>
-              localId && prev?.device?.id === localId && prev.isPlaying ? prev : null,
-            );
+            setPlayback((prev) => (localId && prev?.device?.id === localId && prev.isPlaying ? prev : null));
           }
         })
         .catch(() => {});
@@ -432,12 +575,16 @@ export function App() {
 
     return () => {
       window.clearInterval(pollId);
-      api.invalidate();
-      engine.destroy();
-      if (apiRef.current === api) apiRef.current = null;
-      if (engineRef.current === engine) engineRef.current = null;
+      if (apiRef.current === api) {
+        api.invalidate();
+        apiRef.current = null;
+      }
+      if (engineRef.current === engine) {
+        engine.destroy();
+        engineRef.current = null;
+      }
     };
-  }, [accountEpoch, demoMode, isAuthenticated, loadLibraryData, showToast]);
+  }, [accountEpoch, isAuthenticated, loadLibraryData, showToast]);
 
   // Sync updated access token into existing API client without recreating player
   useEffect(() => {
@@ -447,10 +594,7 @@ export function App() {
   }, [session]);
 
   const enterDemoMode = useCallback(() => {
-    apiRef.current?.invalidate();
-    sessionGenRef.current += 1;
-    resetAccountState();
-    setDemoMode(true);
+    switchToProvider('demo');
     setUser(DEMO_USER);
     setPlaylists(DEMO_PLAYLISTS);
     setAlbums(DEMO_ALBUMS);
@@ -459,13 +603,11 @@ export function App() {
     setDevices(DEMO_DEVICES);
     setQueue(DEMO_TRACKS.slice(1));
     setPlayback({ ...DEMO_PLAYBACK, updatedAt: Date.now() });
-    setActiveSection('home');
-    setSelectedCollection(null);
-  }, [resetAccountState]);
+  }, [switchToProvider]);
 
   // Smooth 250ms playback progress interpolation
   useEffect(() => {
-    if (!playback) {
+    if (!playback || playback.track?.audioQuality?.isLive) {
       setDisplayPositionMs(0);
       return;
     }
@@ -551,21 +693,19 @@ export function App() {
       const hint = lastFocusHintRef.current;
       lastFocusHintRef.current = null;
       const root = mainRef.current || document;
-      const allFocusable = Array.from(
-        root.querySelectorAll<HTMLElement>('[data-focusable="true"]'),
-      ).filter((el) => !el.hasAttribute('disabled') && el.getAttribute('aria-disabled') !== 'true');
+      const allFocusable = Array.from(root.querySelectorAll<HTMLElement>('[data-focusable="true"]')).filter(
+        (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-disabled') !== 'true',
+      );
       let target: HTMLElement | null = null;
       if (hint) {
         if (hint.id) {
           target = allFocusable.find((el) => el.id === hint.id) ?? null;
         }
         if (!target && hint.ariaLabel) {
-          target =
-            allFocusable.find((el) => el.getAttribute('aria-label') === hint.ariaLabel) ?? null;
+          target = allFocusable.find((el) => el.getAttribute('aria-label') === hint.ariaLabel) ?? null;
         }
         if (!target && hint.focusKey) {
-          target =
-            allFocusable.find((el) => el.getAttribute('data-focus-key') === hint.focusKey) ?? null;
+          target = allFocusable.find((el) => el.getAttribute('data-focus-key') === hint.focusKey) ?? null;
         }
         if (!target && hint.text) {
           target = allFocusable.find((el) => el.textContent?.trim() === hint.text) ?? null;
@@ -581,6 +721,7 @@ export function App() {
   useEffect(() => {
     return () => {
       clearAmbientIdleTimer();
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (ambientRestoreTimerRef.current !== null) {
         window.clearTimeout(ambientRestoreTimerRef.current);
       }
@@ -600,7 +741,7 @@ export function App() {
       setLyricsLoading(false);
       return;
     }
-    if (track.mediaType === 'episode') {
+    if (track.mediaType === 'episode' || track.audioQuality?.isLive || activeSource === 'radio') {
       setLyrics(null);
       setLyricsLoading(false);
       return;
@@ -609,30 +750,42 @@ export function App() {
     let cancelled = false;
     setLyrics(null);
     setLyricsLoading(true);
-    void fetchTrackLyrics(track, { signal: controller.signal }).then((result) => {
-      if (!cancelled) {
-        setLyrics(result);
-        setLyricsLoading(false);
-      }
-    });
+    const lookup = async () => {
+      const native = await adapterRef.current?.getTrackLyrics?.(track, controller.signal).catch(() => null);
+      if (native || controller.signal.aborted) return native ?? null;
+      return fetchTrackLyrics(track, { signal: controller.signal });
+    };
+    void lookup()
+      .catch(() => null)
+      .then((result) => {
+        if (!cancelled) {
+          setLyrics(result);
+          setLyricsLoading(false);
+        }
+      });
     return () => {
       cancelled = true;
       controller.abort();
     };
-  }, [activeSection, currentTrackKey, demoMode]);
+  }, [activeSection, currentTrackKey, demoMode, activeSource]);
 
   // Clear Ambient Mode if leaving Now Playing or losing active track
   useEffect(() => {
-    if (!hasTrack || activeSection !== 'now-playing' || Boolean(selectedCollection) || !(session || demoMode)) {
+    if (
+      !hasTrack ||
+      activeSection !== 'now-playing' ||
+      Boolean(selectedCollection) ||
+      activeSource === 'none'
+    ) {
       if (ambientModeRef.current) {
         exitAmbientMode();
       }
     }
-  }, [activeSection, demoMode, exitAmbientMode, hasTrack, selectedCollection, session]);
+  }, [activeSection, activeSource, exitAmbientMode, hasTrack, selectedCollection]);
 
   // Auto-enter Living-Room Ambient Mode after 25s of idle playback on Now Playing
   const canAutoAmbient =
-    Boolean(session || demoMode) &&
+    activeSource !== 'none' &&
     activeSection === 'now-playing' &&
     hasTrack &&
     Boolean(playback?.isPlaying) &&
@@ -678,7 +831,7 @@ export function App() {
       setCurrentLiked(false);
       return;
     }
-    if (demoMode) {
+    if (demoMode || adapterRef.current) {
       setCurrentLiked(likedTracks.some((t) => t.id === track.id));
       return;
     }
@@ -701,10 +854,11 @@ export function App() {
       if (next) focusElement(next);
     }, 60);
     return () => window.clearTimeout(timer);
-  }, [activeSection, selectedCollection, isAuthenticated, demoMode]);
+  }, [activeSection, selectedCollection, activeSource, collectionLoading]);
 
   const handleOpenCollection = useCallback(
     async (collection: CollectionRef) => {
+      const request = ++collectionGenRef.current;
       setSelectedCollection(collection);
       if (demoMode) {
         setCollectionTracks(DEMO_TRACKS);
@@ -712,15 +866,20 @@ export function App() {
         return;
       }
       const api = apiRef.current;
-      if (!api) return;
+      const adapter = adapterRef.current;
       const gen = sessionGenRef.current;
+      const current = () => gen === sessionGenRef.current && request === collectionGenRef.current;
       setCollectionLoading(true);
       setCollectionTracks([]);
       try {
         let tracks: SpotifyTrack[] = [];
-        if (collection.kind === 'liked') {
+        if (adapter) {
+          tracks = await adapter.loadCollectionTracks(collection);
+          if (current() && collection.kind === 'liked') setLikedTracks(tracks);
+        } else if (!api) return;
+        else if (collection.kind === 'liked') {
           tracks = await api.getSavedTracks(50);
-          if (gen === sessionGenRef.current) setLikedTracks(tracks);
+          if (current()) setLikedTracks(tracks);
         } else if (collection.kind === 'playlist') {
           tracks = await api.getPlaylistItems(collection.id, 50);
         } else if (collection.kind === 'album') {
@@ -732,19 +891,35 @@ export function App() {
           };
           tracks = await api.getAlbumTracks(album, 50);
         }
-        if (gen === sessionGenRef.current) setCollectionTracks(tracks);
+        if (current()) setCollectionTracks(tracks);
       } catch (err) {
-        if (!(err instanceof SpotifySessionInvalidatedError) && gen === sessionGenRef.current) {
+        if (!(err instanceof SpotifySessionInvalidatedError) && current()) {
           showToast(err instanceof Error ? err.message : 'Unable to load tracks', 'error');
         }
       } finally {
-        if (gen === sessionGenRef.current) setCollectionLoading(false);
+        if (current()) setCollectionLoading(false);
       }
     },
     [albums, demoMode, showToast],
   );
 
+  const runCommand = useCallback(
+    async (command: (adapter: MusicProviderAdapter) => Promise<void>) => {
+      const adapter = adapterRef.current;
+      const gen = sessionGenRef.current;
+      if (!adapter) return;
+      try {
+        await command(adapter);
+      } catch (err) {
+        if (gen === sessionGenRef.current)
+          showToast(err instanceof Error ? err.message : 'Playback failed', 'error');
+      }
+    },
+    [showToast],
+  );
+
   const handleTogglePlay = useCallback(async () => {
+    if (adapterRef.current) return runCommand((adapter) => adapter.togglePlay());
     ensureAudioActivated();
     if (demoMode) {
       setPlayback((prev) =>
@@ -789,7 +964,7 @@ export function App() {
         showToast(err instanceof Error ? err.message : 'Playback command failed', 'error');
       }
     }
-  }, [demoMode, displayPositionMs, ensureAudioActivated, playback, showToast]);
+  }, [runCommand, demoMode, displayPositionMs, ensureAudioActivated, playback, showToast]);
 
   const handlePlayTrack = useCallback(
     async (track: SpotifyTrack, list?: SpotifyTrack[], contextUri?: string) => {
@@ -814,6 +989,15 @@ export function App() {
         return;
       }
 
+      if (adapterRef.current) {
+        const gen = sessionGenRef.current;
+        return runCommand(async (adapter) => {
+          await adapter.playTrack(track, list, contextUri);
+          if (gen !== sessionGenRef.current) return;
+          setActiveSection('now-playing');
+          setSelectedCollection(null);
+        });
+      }
       const api = apiRef.current;
       if (!api) return;
       const gen = sessionGenRef.current;
@@ -843,7 +1027,7 @@ export function App() {
           track,
           device: targetDevice
             ? { id: targetDevice, name: deviceName, type: 'TV', is_active: true, volume_percent: 100 }
-            : playback?.device ?? null,
+            : (playback?.device ?? null),
           contextUri: contextUri ?? null,
           updatedAt: Date.now(),
         });
@@ -855,10 +1039,11 @@ export function App() {
         }
       }
     },
-    [demoMode, deviceName, ensureAudioActivated, playback, showToast],
+    [runCommand, demoMode, deviceName, ensureAudioActivated, playback, showToast],
   );
 
   const handleNext = useCallback(async () => {
+    if (adapterRef.current) return runCommand((adapter) => adapter.next());
     ensureAudioActivated();
     if (demoMode) {
       const idx = DEMO_TRACKS.findIndex((t) => t.id === playback?.track?.id);
@@ -881,9 +1066,10 @@ export function App() {
         showToast(err instanceof Error ? err.message : 'Skip failed', 'error');
       }
     }
-  }, [demoMode, ensureAudioActivated, handlePlayTrack, playback, showToast]);
+  }, [runCommand, demoMode, ensureAudioActivated, handlePlayTrack, playback, showToast]);
 
   const handlePrevious = useCallback(async () => {
+    if (adapterRef.current) return runCommand((adapter) => adapter.previous());
     ensureAudioActivated();
     if (demoMode) {
       const idx = DEMO_TRACKS.findIndex((t) => t.id === playback?.track?.id);
@@ -906,10 +1092,11 @@ export function App() {
         showToast(err instanceof Error ? err.message : 'Previous failed', 'error');
       }
     }
-  }, [demoMode, ensureAudioActivated, handlePlayTrack, playback, showToast]);
+  }, [runCommand, demoMode, ensureAudioActivated, handlePlayTrack, playback, showToast]);
 
   const handleSeekRelative = useCallback(
     async (deltaMs: number) => {
+      if (adapterRef.current) return runCommand((adapter) => adapter.seekRelative(deltaMs));
       if (!playback?.track) return;
       const duration = playback.durationMs || playback.track.duration_ms;
       const nextPos = Math.max(0, Math.min(duration, displayPositionMs + deltaMs));
@@ -926,10 +1113,11 @@ export function App() {
         // Ignore seek failure
       }
     },
-    [demoMode, displayPositionMs, playback],
+    [runCommand, demoMode, displayPositionMs, playback],
   );
 
   const handleToggleShuffle = useCallback(async () => {
+    if (adapterRef.current) return runCommand((adapter) => adapter.toggleShuffle());
     if (!playback) return;
     const nextState = !playback.shuffleState;
     setPlayback((prev) => (prev ? { ...prev, shuffleState: nextState } : prev));
@@ -943,9 +1131,10 @@ export function App() {
         showToast(err instanceof Error ? err.message : 'Shuffle failed', 'error');
       }
     }
-  }, [demoMode, playback, showToast]);
+  }, [runCommand, demoMode, playback, showToast]);
 
   const handleCycleRepeat = useCallback(async () => {
+    if (adapterRef.current) return runCommand((adapter) => adapter.cycleRepeat());
     if (!playback) return;
     const order: RepeatMode[] = ['off', 'context', 'track'];
     const nextMode = order[(order.indexOf(playback.repeatState) + 1) % order.length];
@@ -960,11 +1149,24 @@ export function App() {
         showToast(err instanceof Error ? err.message : 'Repeat failed', 'error');
       }
     }
-  }, [demoMode, playback, showToast]);
+  }, [runCommand, demoMode, playback, showToast]);
 
   const handleToggleLike = useCallback(async () => {
     const track = playback?.track;
     if (!track || track.mediaType === 'episode') return;
+    if (adapterRef.current) {
+      const gen = sessionGenRef.current;
+      return runCommand(async (adapter) => {
+        if (!adapter.toggleFavorite) return;
+        const saved = await adapter.toggleFavorite(track, currentLiked);
+        if (gen !== sessionGenRef.current) return;
+        setLikedTracks((prev) => {
+          const others = prev.filter((item) => item.id !== track.id);
+          return saved ? [track, ...others] : others;
+        });
+        showToast(saved ? 'Added to favorites' : 'Removed from favorites', 'ok');
+      });
+    }
     const nextLiked = !currentLiked;
     setCurrentLiked(nextLiked);
     if (demoMode) {
@@ -994,7 +1196,7 @@ export function App() {
         showToast(err instanceof Error ? err.message : 'Unable to update Liked Songs', 'error');
       }
     }
-  }, [currentLiked, demoMode, playback?.track, showToast]);
+  }, [currentLiked, demoMode, playback?.track, showToast, runCommand]);
 
   const handleSelectDevice = useCallback(
     async (deviceId: string) => {
@@ -1037,6 +1239,7 @@ export function App() {
           playlists: DEMO_PLAYLISTS.filter((p) => p.name.toLowerCase().includes(q)),
         };
       }
+      if (adapterRef.current) return adapterRef.current.search(query);
       if (!apiRef.current) {
         return { tracks: [], albums: [], artists: [], playlists: [] };
       }
@@ -1046,11 +1249,14 @@ export function App() {
   );
 
   const handleStartTvOAuth = useCallback(async (clientId: string) => {
+    if (IS_APPSTORE_EDITION) return;
+    const gen = sessionGenRef.current;
     setAuthBusy(true);
     setAuthError(null);
     try {
       const verifier = generateCodeVerifier();
       const challenge = await generateCodeChallenge(verifier);
+      if (gen !== sessionGenRef.current) return;
       const state = generateStateToken();
       savePendingPkce({
         clientId,
@@ -1080,12 +1286,12 @@ export function App() {
       setSelectedCollection(null);
       return true;
     }
-    if (activeSection !== 'home' && (session || demoMode)) {
+    if (activeSection !== 'home') {
       setActiveSection('home');
       return true;
     }
     return false;
-  }, [activeSection, demoMode, exitAmbientMode, selectedCollection, session]);
+  }, [activeSection, exitAmbientMode, selectedCollection]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1161,33 +1367,64 @@ export function App() {
       window.removeEventListener('keydown', onKeyDown);
       delete window.__onVegaMediaKey;
     };
-  }, [ensureAudioActivated, exitAmbientMode, handleBackAction, handleNext, handlePrevious, handleTogglePlay, scheduleAmbientIdleTimer]);
+  }, [
+    ensureAudioActivated,
+    exitAmbientMode,
+    handleBackAction,
+    handleNext,
+    handlePrevious,
+    handleTogglePlay,
+    scheduleAmbientIdleTimer,
+  ]);
 
-  const handleSignOut = () => {
-    apiRef.current?.invalidate();
-    apiRef.current = null;
-    sessionGenRef.current += 1;
-    sessionRef.current = null;
-    clearAuthSession();
-    clearPendingPkce();
-    resetAccountState();
-    setDemoMode(false);
-    setSession(null);
-    setAccountEpoch((prev) => prev + 1);
-    setActiveSection('home');
-    postBridgeMessage('ROTATE_PIN');
+  const disconnect = (id: MusicProviderId) => {
+    if (id === 'spotify') {
+      if (window.__VEGA_BRIDGE__) window.__VEGA_BRIDGE__.auth = null;
+      sessionRef.current = null;
+      clearAuthSession();
+      clearPendingPkce();
+      setSession(null);
+      postBridgeMessage('ROTATE_PIN');
+    } else {
+      clearProviderConfig(id);
+    }
+    if (activeProvider === id) {
+      switchToProvider('none');
+      if (activeSection === 'sources') setActiveSection('sources');
+    } else {
+      showToast(`${PROVIDER_DISPLAY_NAMES[id]} disconnected`, 'ok');
+    }
   };
 
-  if (!session && !demoMode) {
+  const updateStations = (change: (radio: RadioProvider) => void) => {
+    const radio =
+      adapterRef.current instanceof RadioProvider
+        ? adapterRef.current
+        : new RadioProvider({ onPlayback: () => {} });
+    try {
+      change(radio);
+      if (radio === adapterRef.current) void loadProviderHome(radio);
+      showToast('Stations updated', 'ok');
+    } finally {
+      if (radio !== adapterRef.current) radio.destroy();
+    }
+  };
+
+  const setup = { pairing, onStartTvOAuth: handleStartTvOAuth, busy: authBusy, error: authError };
+  const capabilities = {
+    providerLabel,
+    activeProvider,
+    supportsFavorites: adapterRef.current?.supportsFavorites ?? activeProvider !== 'apple',
+  };
+
+  if (activeSource === 'none' && activeSection !== 'sources') {
     return (
       <>
         <OnboardingScreen
-          diagnostics={diagnostics}
-          pairing={pairing}
-          onStartTvOAuth={handleStartTvOAuth}
+          {...setup}
+          onRadio={() => switchToProvider('radio')}
+          onSources={() => setActiveSection('sources')}
           onEnterDemo={enterDemoMode}
-          busy={authBusy}
-          error={authError}
         />
         {toast && <div className={`toast-bar ${toast.tone}`}>{toast.message}</div>}
       </>
@@ -1201,14 +1438,15 @@ export function App() {
       : `radial-gradient(circle at 18% 12%, ${rgbToCss(ambientColor, 0.2)} 0%, rgba(8,10,12,0.94) 55%)`;
 
   return (
-    <div className={`app-shell ${ambientMode ? 'ambient-active' : ''}`}>
+    <div data-source={activeSource} className={`app-shell ${ambientMode ? 'ambient-active' : ''}`}>
       <div className="ambient-backdrop" style={{ background: ambientBg }} />
       <div className="ambient-vignette" />
 
       <SidebarRail
         activeSection={activeSection}
         diagnostics={diagnostics}
-        demoMode={demoMode}
+        providerLabel={providerLabel}
+        spotifyActive={isAuthenticated}
         onSelect={(section) => {
           setSelectedCollection(null);
           setActiveSection(section);
@@ -1218,7 +1456,11 @@ export function App() {
 
       <main className="main-viewport" ref={mainRef}>
         <div className={`screen-scroll ${showMiniBar ? 'has-mini-bar' : ''}`}>
-          {selectedCollection ? (
+          {selectedCollection && collectionLoading && !isAuthenticated ? (
+            <div className="empty-state" role="status">
+              Loading {selectedCollection.title} from {providerLabel}...
+            </div>
+          ) : selectedCollection ? (
             <CollectionDetailScreen
               collection={selectedCollection}
               tracks={collectionTracks}
@@ -1236,6 +1478,8 @@ export function App() {
                 if (collectionTracks.length === 0) return;
                 if (shuffle && !demoMode && apiRef.current) {
                   void apiRef.current.setShuffle(true, engineRef.current?.getDeviceId());
+                } else if (shuffle && adapterRef.current && !playback?.shuffleState) {
+                  void runCommand((adapter) => adapter.toggleShuffle());
                 }
                 const first = shuffle
                   ? collectionTracks[Math.floor(Math.random() * collectionTracks.length)]
@@ -1247,8 +1491,34 @@ export function App() {
                 );
               }}
             />
+          ) : activeSection === 'sources' ? (
+            <SourcesScreen
+              {...setup}
+              activeProvider={activeProvider}
+              spotifyConnected={Boolean(session)}
+              onBack={() => setActiveSection('home')}
+              onSwitch={switchToProvider}
+              onDisconnect={disconnect}
+              onConnectJellyfin={(config) => {
+                saveProviderConfig('jellyfin', config);
+                switchToProvider('jellyfin');
+              }}
+              onConnectSubsonic={(config) => {
+                saveProviderConfig('subsonic', config);
+                switchToProvider('subsonic');
+              }}
+              onConnectApple={(config) => {
+                saveProviderConfig('apple', config);
+                switchToProvider('apple');
+              }}
+              onAddStation={(name, url, genre) =>
+                updateStations((radio) => radio.addCustomStation(name, url, genre))
+              }
+              onRemoveStation={(id) => updateStations((radio) => radio.removeCustomStation(id))}
+            />
           ) : activeSection === 'home' ? (
             <HomeScreen
+              {...capabilities}
               user={user}
               playlists={playlists}
               albums={albums}
@@ -1266,6 +1536,7 @@ export function App() {
             />
           ) : activeSection === 'library' ? (
             <LibraryScreen
+              {...capabilities}
               playlists={playlists}
               albums={albums}
               likedCount={likedTracks.length}
@@ -1273,12 +1544,18 @@ export function App() {
             />
           ) : activeSection === 'search' ? (
             <SearchScreen
+              {...capabilities}
               onSearch={handleSearch}
               onPlayTrack={(track, list) => void handlePlayTrack(track, list)}
               onOpenCollection={handleOpenCollection}
             />
           ) : activeSection === 'now-playing' ? (
             <NowPlayingScreen
+              {...capabilities}
+              supportsDevices={adapterRef.current?.supportsDevices ?? (isAuthenticated || demoMode)}
+              supportsSeek={adapterRef.current?.supportsSeek ?? activeProvider !== 'radio'}
+              supportsAudioAnalysis={adapterRef.current?.supportsAudioAnalysis ?? false}
+              audioLevel={audioLevel}
               playback={playback}
               displayPositionMs={displayPositionMs}
               devices={devices}
@@ -1303,6 +1580,7 @@ export function App() {
             />
           ) : (
             <SettingsScreen
+              {...capabilities}
               user={user}
               deviceName={deviceName}
               diagnostics={diagnostics}
@@ -1322,7 +1600,11 @@ export function App() {
                 if (engineRef.current) void engineRef.current.runProbeOnly();
                 else setDiagnostics(collectStaticDiagnostics());
               }}
-              onSignOut={handleSignOut}
+              onSignOut={() => {
+                if (activeProvider === 'radio') setActiveSection('sources');
+                else if (activeProvider) disconnect(activeProvider);
+                else switchToProvider('none');
+              }}
             />
           )}
         </div>

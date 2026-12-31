@@ -12,3 +12,4 @@ vega-app/assets/web/
 .DS_Store
 coverage/
 .tmp/
+.vpkg-build.lock

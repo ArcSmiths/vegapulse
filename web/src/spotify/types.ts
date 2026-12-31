@@ -1,3 +1,5 @@
+import type { AudioQualityInfo, MusicProviderId, ProvidersBridgeState } from '../providers/types';
+
 export interface SpotifyImage {
   url: string;
   height?: number | null;
@@ -24,6 +26,9 @@ export interface SpotifyAlbum {
 }
 
 export interface SpotifyTrack {
+  audioQuality?: AudioQualityInfo;
+  streamUrl?: string;
+  providerId?: MusicProviderId;
   id: string;
   uri: string;
   name: string;
@@ -129,7 +134,7 @@ export interface PlayerDiagnostics {
   tokenExpiresAt: number | null;
 }
 
-export type NavSection = 'home' | 'search' | 'library' | 'now-playing' | 'settings';
+export type NavSection = 'home' | 'sources' | 'search' | 'library' | 'now-playing' | 'settings';
 
 export type CollectionKind = 'playlist' | 'album' | 'liked';
 
@@ -143,6 +148,8 @@ export interface CollectionRef {
 }
 
 export interface VegaBridgeState {
+  providers?: ProvidersBridgeState;
+  activeProvider?: MusicProviderId | null;
   auth?: AuthSession | null;
   deviceName?: string;
   pairing?: Partial<PairingInfo>;
@@ -156,6 +163,7 @@ declare global {
     ReactNativeWebView?: {
       postMessage: (message: string) => void;
     };
+    __onVegaProviderPaired?: (payload: { provider: MusicProviderId; auth: unknown }) => void;
     __onVegaMediaKey?: (key: string) => void;
     __onSpotifyOAuthCallback?: (payload: {
       code?: string;

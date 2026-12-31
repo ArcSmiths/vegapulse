@@ -1,6 +1,22 @@
 {
-  "name": "@amazon-devices/localhttpserver",
-  "version": "0.0.1",
+  "name": "@arcsmiths/vega-local-server",
+  "version": "0.1.0",
+  "description": "Hardened C++17 loopback HTTP server, companion pairing endpoint, and private storage TurboModule for Amazon Vega OS",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ArcSmiths/vega-local-server.git"
+  },
+  "keywords": [
+    "amazon",
+    "vega-os",
+    "kepler",
+    "fire-tv",
+    "turbomodule",
+    "http-server",
+    "widevine",
+    "cpp17"
+  ],
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [

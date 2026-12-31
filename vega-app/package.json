@@ -17,9 +17,9 @@
     "release": "npm-run-all lint test build:app"
     },
   "dependencies": {
-    "@amazon-devices/localhttpserver": "file:../vega-local-server",
     "@amazon-devices/react-native-kepler": "~4.0.0",
     "@amazon-devices/webview": "~4.0.0",
+    "@arcsmiths/vega-local-server": "file:../vega-local-server",
     "react": "19.2.0",
     "react-native": "0.83.0"
   },

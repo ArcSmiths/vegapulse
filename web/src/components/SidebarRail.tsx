@@ -1,15 +1,17 @@
-import { Disc3, Home, Library, Music2, Search, Settings } from 'lucide-react';
+import { Disc3, Home, Library, Music2, Radio, Search, Settings } from 'lucide-react';
 import type { NavSection, PlayerDiagnostics } from '../spotify/types';
 
 interface SidebarRailProps {
   activeSection: NavSection;
   onSelect: (section: NavSection) => void;
   diagnostics: PlayerDiagnostics;
-  demoMode: boolean;
+  providerLabel: string;
+  spotifyActive: boolean;
 }
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof Home }> = [
   { id: 'home', label: 'Home', icon: Home },
+  { id: 'sources', label: 'Sources', icon: Radio },
   { id: 'search', label: 'Search', icon: Search },
   { id: 'library', label: 'Library', icon: Library },
   { id: 'now-playing', label: 'Playing', icon: Disc3 },
@@ -20,23 +22,16 @@ export function SidebarRail({
   activeSection,
   onSelect,
   diagnostics,
-  demoMode,
+  providerLabel,
+  spotifyActive,
 }: SidebarRailProps) {
-  const statusClass = demoMode
+  const statusClass = !spotifyActive
     ? 'ready'
     : diagnostics.sdkReady
       ? 'ready'
       : diagnostics.lastError
         ? 'error'
         : 'warn';
-
-  const statusLabel = demoMode
-    ? 'Preview'
-    : diagnostics.sdkReady
-      ? 'Ready'
-      : diagnostics.lastError
-        ? 'Issue'
-        : 'Linking';
 
   return (
     <aside className="sidebar-rail" aria-label="Primary navigation">
@@ -47,30 +42,32 @@ export function SidebarRail({
       </div>
 
       <nav className="rail-nav">
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const isActive = activeSection === item.id;
-          return (
-            <button
-              key={item.id}
-              id={`nav-${item.id}`}
-              type="button"
-              data-focusable="true"
-              data-focus-key={`nav-${item.id}`}
-              className={`rail-item ${isActive ? 'active' : ''}`}
-              aria-current={isActive ? 'page' : undefined}
-              onClick={() => onSelect(item.id)}
-            >
-              <Icon size={24} strokeWidth={isActive ? 2.4 : 2} />
-              <span className="rail-label">{item.label}</span>
-            </button>
-          );
-        })}
+        {NAV_ITEMS.filter((item) => providerLabel || item.id === 'home' || item.id === 'sources').map(
+          (item) => {
+            const Icon = item.icon;
+            const isActive = activeSection === item.id;
+            return (
+              <button
+                key={item.id}
+                id={`nav-${item.id}`}
+                type="button"
+                data-focusable="true"
+                data-focus-key={`nav-${item.id}`}
+                className={`rail-item ${isActive ? 'active' : ''}`}
+                aria-current={isActive ? 'page' : undefined}
+                onClick={() => onSelect(item.id)}
+              >
+                <Icon size={24} strokeWidth={isActive ? 2.4 : 2} />
+                <span className="rail-label">{item.label}</span>
+              </button>
+            );
+          },
+        )}
       </nav>
 
       <div className="rail-status">
-        <span className={`status-dot ${statusClass}`} />
-        <span>{statusLabel}</span>
+        {providerLabel && <span className={`status-dot ${statusClass}`} />}
+        <span>{providerLabel}</span>
       </div>
     </aside>
   );

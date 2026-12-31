@@ -1,3 +1,4 @@
+import { formatAudioQualityBadge } from '../providers/types';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlignLeft,
@@ -6,6 +7,7 @@ import {
   ListMusic,
   Pause,
   Play,
+  Radio,
   Repeat,
   Repeat1,
   Shuffle,
@@ -21,6 +23,12 @@ import { formatDuration } from '../utils/ambientColor';
 export type NowPlayingDrawer = 'none' | 'devices' | 'queue' | 'lyrics';
 
 interface NowPlayingScreenProps {
+  providerLabel?: string;
+  supportsDevices?: boolean;
+  supportsFavorites?: boolean;
+  supportsSeek?: boolean;
+  supportsAudioAnalysis?: boolean;
+  audioLevel?: number;
   playback: PlaybackState | null;
   displayPositionMs: number;
   devices: SpotifyDevice[];
@@ -45,6 +53,12 @@ interface NowPlayingScreenProps {
 }
 
 export function NowPlayingScreen({
+  providerLabel = 'Spotify',
+  supportsDevices = true,
+  supportsFavorites = true,
+  supportsSeek = true,
+  audioLevel = 0,
+  supportsAudioAnalysis = audioLevel > 0,
   playback,
   displayPositionMs,
   devices,
@@ -94,16 +108,27 @@ export function NowPlayingScreen({
           Nothing playing yet
         </h2>
         <p style={{ margin: 0, fontSize: 18 }}>
-          Pick a track from Home or select this TV in the Spotify mobile app.
+          {providerLabel === 'Spotify'
+            ? 'Pick a track from Home or select this TV in the Spotify mobile app.'
+            : `Pick something from ${providerLabel} on Home or Search.`}
         </p>
       </div>
     );
   }
 
   const track = playback.track;
+  const live = track.audioQuality?.isLive || !supportsSeek;
+  const quality = formatAudioQualityBadge(track.audioQuality);
+  const badge = quality && quality !== 'LIVE' && <span className="quality-pill">{quality}</span>;
+  const liveBar = (
+    <div className="live-bar">
+      <span className="quality-pill">LIVE</span>
+    </div>
+  );
+  const level = Number.isFinite(audioLevel) ? Math.max(0, Math.min(audioLevel, 1)) : 0;
   const artUrl = track.album?.images?.[0]?.url;
   const artistNames = (track.artists ?? []).map((a) => a.name).join(', ');
-  const albumName = track.album?.name ?? '';
+  const albumName = track.providerId === 'radio' && track.id.startsWith('soma-') ? 'SomaFM' : (track.album?.name ?? '');
   const duration = playback.durationMs || track.duration_ms || 1;
   const progressPct = Math.min(100, Math.max(0, (displayPositionMs / duration) * 100));
 
@@ -118,9 +143,7 @@ export function NowPlayingScreen({
   if (ambientMode) {
     const currentLine = activeLyricIdx >= 0 ? syncedLines[activeLyricIdx] : null;
     const nextLine =
-      activeLyricIdx >= 0 && activeLyricIdx + 1 < syncedLines.length
-        ? syncedLines[activeLyricIdx + 1]
-        : null;
+      activeLyricIdx >= 0 && activeLyricIdx + 1 < syncedLines.length ? syncedLines[activeLyricIdx + 1] : null;
 
     return (
       <div
@@ -129,10 +152,13 @@ export function NowPlayingScreen({
         aria-label="Living-room ambient display"
         onClick={onExitAmbient}
       >
+        <div className="ambient-aura" style={{ opacity: 0.12 + 0.42 * level }} />
         <div className="ambient-drift-stage">
           <div className="ambient-art-frame">
             {artUrl ? (
               <img src={artUrl} alt="" className="np-art" />
+            ) : live ? (
+              <Radio className="station-symbol" />
             ) : (
               <Disc3 size={140} color="var(--text-muted)" />
             )}
@@ -140,7 +166,7 @@ export function NowPlayingScreen({
 
           <div className="ambient-meta">
             <div className="screen-eyebrow" style={{ marginBottom: 14 }}>
-              {playback.device ? `Playing on ${playback.device.name}` : 'Now Playing'}
+              {playback.device ? `Playing on ${playback.device.name}` : providerLabel}
             </div>
             <h1 className="ambient-title">{track.name}</h1>
             <p className="ambient-artist">
@@ -155,15 +181,36 @@ export function NowPlayingScreen({
               </div>
             )}
 
-            <div className="ambient-progress">
-              <div className="progress-track">
-                <div className="progress-fill" style={{ width: `${progressPct}%` }} />
+            {(badge || supportsAudioAnalysis) && (
+              <div className="ambient-signal">
+                {badge}
+                {supportsAudioAnalysis && (
+                  <div className="signal-bars" aria-hidden="true">
+                    {Array.from({ length: 24 }, (_, i) => (
+                      <i
+                        key={i}
+                        style={{
+                          transform: `scaleY(${0.1 + level * (0.58 + 0.32 * Math.sin(i * 2.4 + level * 5))})`,
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
               </div>
-              <div className="progress-times">
-                <span>{formatDuration(displayPositionMs)}</span>
-                <span>{formatDuration(duration)}</span>
+            )}
+            {live ? (
+              liveBar
+            ) : (
+              <div className="ambient-progress">
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${progressPct}%` }} />
+                </div>
+                <div className="progress-times">
+                  <span>{formatDuration(displayPositionMs)}</span>
+                  <span>{formatDuration(duration)}</span>
+                </div>
               </div>
-            </div>
+            )}
           </div>
         </div>
         <div className="ambient-hint">Press any key to return</div>
@@ -176,6 +223,8 @@ export function NowPlayingScreen({
       <div className="np-art-wrap">
         {artUrl ? (
           <img src={artUrl} alt="" className="np-art" />
+        ) : live ? (
+          <Radio className="station-symbol" />
         ) : (
           <Disc3 size={120} color="var(--text-muted)" />
         )}
@@ -183,40 +232,45 @@ export function NowPlayingScreen({
 
       <div style={{ minWidth: 0 }}>
         <div className="screen-eyebrow" style={{ marginBottom: 14 }}>
-          {playback.device ? `Playing on ${playback.device.name}` : 'Now Playing'}
+          {playback.device ? `Playing on ${playback.device.name}` : providerLabel}
         </div>
         <h1 className="np-meta-title">{track.name}</h1>
         <p className="np-meta-artist">{artistNames}</p>
-        <p className="np-meta-album">{albumName}</p>
-
-        <button
-          type="button"
-          data-focusable="true"
-          data-focus-left="nav-now-playing"
-          className="np-timeline"
-          aria-label="Playback timeline. Press left or right to seek 10 seconds."
-          onKeyDown={(e) => {
-            if (e.key === 'ArrowLeft') {
-              e.preventDefault();
-              e.stopPropagation();
-              onSeekRelative(-10_000);
-            } else if (e.key === 'ArrowRight') {
-              e.preventDefault();
-              e.stopPropagation();
-              onSeekRelative(10_000);
-            }
-          }}
-          onClick={() => onSeekRelative(10_000)}
-        >
-          <div className="progress-track">
-            <div className="progress-fill" style={{ width: `${progressPct}%` }} />
-          </div>
-          <div className="progress-times">
-            <span>{formatDuration(displayPositionMs)}</span>
-            <span>Use Left / Right to seek 10s</span>
-            <span>{formatDuration(duration)}</span>
-          </div>
-        </button>
+        <p className="np-meta-album">
+          {albumName} {badge}
+        </p>
+        {live ? (
+          liveBar
+        ) : (
+          <button
+            type="button"
+            data-focusable="true"
+            data-focus-left="nav-now-playing"
+            className="np-timeline"
+            aria-label="Playback timeline. Press left or right to seek 10 seconds."
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                e.stopPropagation();
+                onSeekRelative(-10_000);
+              } else if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                e.stopPropagation();
+                onSeekRelative(10_000);
+              }
+            }}
+            onClick={() => onSeekRelative(10_000)}
+          >
+            <div className="progress-track">
+              <div className="progress-fill" style={{ width: `${progressPct}%` }} />
+            </div>
+            <div className="progress-times">
+              <span>{formatDuration(displayPositionMs)}</span>
+              <span>Use Left / Right to seek 10s</span>
+              <span>{formatDuration(duration)}</span>
+            </div>
+          </button>
+        )}
 
         <div className="np-controls">
           <button
@@ -277,43 +331,44 @@ export function NowPlayingScreen({
         </div>
 
         <div className="np-secondary-controls">
-          <button
-            type="button"
-            data-focusable="true"
-            data-focus-left="nav-now-playing"
-            className={isLiked ? 'btn-active-tint' : 'btn-ghost'}
-            onClick={onToggleLike}
-          >
-            <Heart size={18} fill={isLiked ? 'currentColor' : 'none'} />
-            {isLiked ? 'Liked' : 'Save'}
-          </button>
-          <button
-            type="button"
-            data-focusable="true"
-            className={drawer === 'lyrics' ? 'btn-active-tint' : 'btn-ghost'}
-            onClick={() => toggleDrawer('lyrics')}
-          >
-            <AlignLeft size={18} />
-            Lyrics
-          </button>
-          <button
-            type="button"
-            data-focusable="true"
-            className="btn-ghost"
-            onClick={onEnterAmbient}
-          >
+          {supportsFavorites && (
+            <button
+              type="button"
+              data-focusable="true"
+              data-focus-left="nav-now-playing"
+              className={isLiked ? 'btn-active-tint' : 'btn-ghost'}
+              onClick={onToggleLike}
+            >
+              <Heart size={18} fill={isLiked ? 'currentColor' : 'none'} />
+              {isLiked ? 'Liked' : 'Save'}
+            </button>
+          )}
+          {!live && (
+            <button
+              type="button"
+              data-focusable="true"
+              className={drawer === 'lyrics' ? 'btn-active-tint' : 'btn-ghost'}
+              onClick={() => toggleDrawer('lyrics')}
+            >
+              <AlignLeft size={18} />
+              Lyrics
+            </button>
+          )}
+          <button type="button" data-focusable="true" className="btn-ghost" onClick={onEnterAmbient}>
             <Sparkles size={18} />
             Ambient
           </button>
-          <button
-            type="button"
-            data-focusable="true"
-            className={drawer === 'devices' ? 'btn-active-tint' : 'btn-ghost'}
-            onClick={() => toggleDrawer('devices')}
-          >
-            <Speaker size={18} />
-            Devices ({devices.length})
-          </button>
+          {supportsDevices && (
+            <button
+              type="button"
+              data-focusable="true"
+              className={drawer === 'devices' ? 'btn-active-tint' : 'btn-ghost'}
+              onClick={() => toggleDrawer('devices')}
+            >
+              <Speaker size={18} />
+              Devices ({devices.length})
+            </button>
+          )}
           <button
             type="button"
             data-focusable="true"
@@ -344,7 +399,16 @@ export function NowPlayingScreen({
               }
             }}
           >
-            <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 14, color: 'var(--text-secondary)', letterSpacing: '0.06em', textTransform: 'uppercase' }}>
+            <div
+              style={{
+                fontSize: 14,
+                fontWeight: 700,
+                marginBottom: 14,
+                color: 'var(--text-secondary)',
+                letterSpacing: '0.06em',
+                textTransform: 'uppercase',
+              }}
+            >
               {lyrics?.source === 'demo' ? 'Synced Lyrics (Preview)' : 'Synced Lyrics'}
             </div>
             {lyricsLoading ? (
@@ -375,10 +439,10 @@ export function NowPlayingScreen({
           </div>
         )}
 
-        {drawer === 'devices' && (
+        {supportsDevices && drawer === 'devices' && (
           <div className="np-drawer">
             <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 12, color: 'var(--text-secondary)' }}>
-              Spotify Connect Devices
+              {providerLabel === 'Spotify' ? 'Spotify Connect Devices' : 'Devices'}
             </div>
             {devices.length === 0 ? (
               <div style={{ fontSize: 15, color: 'var(--text-muted)' }}>No active Connect devices found.</div>
@@ -424,15 +488,25 @@ export function NowPlayingScreen({
                   onClick={() => onPlayTrack(qTrack, queue)}
                 >
                   <div style={{ minWidth: 0, textAlign: 'left' }}>
-                    <div style={{ fontSize: 16, fontWeight: 650, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    <div
+                      style={{
+                        fontSize: 16,
+                        fontWeight: 650,
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
                       {qTrack.name}
                     </div>
                     <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
                       {(qTrack.artists ?? []).map((a) => a.name).join(', ')}
                     </div>
                   </div>
-                  <div style={{ fontSize: 13, color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
-                    {formatDuration(qTrack.duration_ms)}
+                  <div
+                    style={{ fontSize: 13, color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}
+                  >
+                    {qTrack.audioQuality?.isLive ? 'LIVE' : formatDuration(qTrack.duration_ms)}
                   </div>
                 </button>
               ))

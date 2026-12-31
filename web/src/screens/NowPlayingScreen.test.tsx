@@ -150,4 +150,36 @@ describe('NowPlayingScreen lyrics and ambient mode', () => {
     });
     expect(onExitAmbient).toHaveBeenCalledTimes(1);
   });
+
+  it('shows live status or lossless quality with provider-specific controls', () => {
+    const props = {
+      displayPositionMs: 0, devices: [], queue: [], isLiked: false, lyrics: null,
+      lyricsLoading: false, ambientMode: false, supportsDevices: false,
+      onEnterAmbient: vi.fn(), onExitAmbient: vi.fn(), onTogglePlay: vi.fn(),
+      onPrevious: vi.fn(), onNext: vi.fn(), onSeekRelative: vi.fn(), onToggleShuffle: vi.fn(),
+      onCycleRepeat: vi.fn(), onToggleLike: vi.fn(), onSelectDevice: vi.fn(),
+      onRefreshConnect: vi.fn(), onPlayTrack: vi.fn(),
+    };
+    const radio = {
+      ...SAMPLE_PLAYBACK,
+      track: { ...SAMPLE_PLAYBACK.track!, audioQuality: { isLive: true } },
+    };
+    act(() => root.render(<NowPlayingScreen {...props} playback={radio} supportsSeek={false} />));
+    expect(container.querySelector('.live-bar')?.textContent).toBe('LIVE');
+    expect(container.querySelector('.np-timeline')).toBeNull();
+    expect(container.textContent).not.toContain('Devices');
+    const lossless = {
+      ...SAMPLE_PLAYBACK,
+      track: { ...SAMPLE_PLAYBACK.track!, audioQuality: {
+        codec: 'flac', bitDepth: 24, sampleRateHz: 96000, directPlay: true,
+      } },
+    };
+    act(() => root.render(<NowPlayingScreen {...props} playback={lossless} supportsFavorites={false} />));
+    expect(container.textContent).toContain('FLAC 24-bit / 96 kHz Direct Play');
+    expect(container.textContent).not.toContain('Save');
+    expect(container.querySelector('.np-timeline')).not.toBeNull();
+    act(() => root.render(<NowPlayingScreen {...props} playback={lossless} ambientMode audioLevel={0.5} />));
+    expect(container.textContent).toContain('FLAC 24-bit / 96 kHz Direct Play');
+    expect(container.querySelectorAll('.signal-bars i')).toHaveLength(24);
+  });
 });

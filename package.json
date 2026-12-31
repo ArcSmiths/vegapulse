@@ -1,8 +1,8 @@
 {
   "name": "vegapulse",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Unofficial open-source 10-foot Spotify Web Playback and Connect TV client for Amazon Vega OS (Fire TV Stick 4K)",
+  "description": "Open-source 10-foot living-room music player for Amazon Vega OS (Live Radio, Jellyfin, OpenSubsonic, Spotify, Apple Music)",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -13,7 +13,9 @@
     "dev:web": "npm --prefix web run dev",
     "test": "npm --prefix web test",
     "typecheck": "npm --prefix web run typecheck",
-    "build:vpkg": "npm run build:web && node scripts/build-vpkg.mjs",
+    "build:vpkg": "node scripts/build-vpkg.mjs",
+    "build:vpkg:appstore": "node scripts/build-vpkg.mjs --appstore",
+    "pair:apple": "node scripts/pair-apple-music.mjs",
     "pair": "node scripts/pair-spotify.mjs"
   }
 }

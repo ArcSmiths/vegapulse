@@ -1,4 +1,3 @@
-import LocalHttpServer from '@amazon-devices/localhttpserver';
 import {
   useHideSplashScreenCallback,
   usePreventHideSplashScreen,
@@ -15,9 +14,15 @@ import {
   WebViewMethods,
   WebViewNavigationEvent,
 } from '@amazon-devices/webview/dist/types/WebViewTypes';
+import LocalHttpServer from '@arcsmiths/vega-local-server';
 import * as React from 'react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
+
+declare const __VEGAPULSE_APPSTORE_EDITION__: boolean | undefined;
+
+const IS_APPSTORE_EDITION =
+  typeof __VEGAPULSE_APPSTORE_EDITION__ === 'boolean' ? __VEGAPULSE_APPSTORE_EDITION__ : false;
 
 const SERVER_PORT = 18888;
 const APP_ORIGIN = `http://127.0.0.1:${SERVER_PORT}`;
@@ -26,6 +31,32 @@ const WEB_ROOT_DIR = '/pkg/assets/web';
 const OAUTH_AUTHORIZE_PREFIX = 'https://accounts.spotify.com/authorize?';
 const OAUTH_CALLBACK_ORIGIN = 'http://127.0.0.1:8888';
 const OAUTH_CALLBACK_PATH = '/callback';
+const ACTIVE_PROVIDER_STORAGE_KEY = 'active_provider';
+const MAX_RADIO_ENTRIES = 200;
+const MAX_RADIO_TEXT_LENGTH = 2048;
+const FULL_EDITION_MESSAGE_TYPES: readonly unknown[] = ['START_OAUTH', 'AUTH_SAVE', 'AUTH_CLEAR'];
+const FULL_EDITION_PROVIDERS: readonly unknown[] = ['spotify', 'apple'];
+
+const ALLOWED_PROVIDER_STORAGE_KEYS = {
+  jellyfin: 'jellyfin_auth',
+  subsonic: 'subsonic_auth',
+  apple: 'apple_auth',
+  radio: 'radio_prefs',
+} as const;
+const VALID_ACTIVE_PROVIDERS = ['radio', 'jellyfin', 'subsonic', 'spotify', 'apple'] as const;
+
+type StoredProviderId = keyof typeof ALLOWED_PROVIDER_STORAGE_KEYS;
+type PairedProviderId = Exclude<StoredProviderId, 'radio'>;
+type ActiveProviderId = (typeof VALID_ACTIVE_PROVIDERS)[number];
+type ProviderConfig = Record<string, unknown>;
+type ProviderConfigs = Record<StoredProviderId, ProviderConfig | null>;
+
+const EMPTY_PROVIDER_CONFIGS: ProviderConfigs = {
+  jellyfin: null,
+  subsonic: null,
+  apple: null,
+  radio: null,
+};
 
 interface ServerStartResult {
   ok: boolean;
@@ -42,6 +73,10 @@ interface OAuthCallbackPayload {
   error?: string;
 }
 
+interface AppProps {
+  appstoreEdition?: boolean;
+}
+
 interface TvKeyEvent {
   eventType?: string;
   eventKeyAction?: number;
@@ -52,6 +87,10 @@ function safeJsonForInlineScript(value: unknown): string {
     .replace(/</g, '\\u003c')
     .replace(/\u2028/g, '\\u2028')
     .replace(/\u2029/g, '\\u2029');
+}
+
+function runInAppDocument(scriptBody: string): string {
+  return `if (window === window.top && window.location.origin === ${safeJsonForInlineScript(APP_ORIGIN)} && window.location.pathname === '/') { ${scriptBody} } true;`;
 }
 
 function constantTimeStringEquals(a: string, b: string): boolean {
@@ -114,33 +153,279 @@ function parseQueryParams(rawUrl: string): Record<string, string> {
   return out;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function parseStoredJson(raw: string): Record<string, unknown> | null {
   if (!raw) {
     return null;
   }
   try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+    const parsed: unknown = JSON.parse(raw);
+    return isRecord(parsed) ? parsed : null;
   } catch {
     return null;
   }
 }
 
 function isValidAuthShape(value: Record<string, unknown> | null): boolean {
-  if (!value) {
+  return (
+    value !== null &&
+    isNonBlankString(value.clientId) &&
+    isNonBlankString(value.accessToken) &&
+    isNonBlankString(value.refreshToken) &&
+    isPositiveFiniteNumber(value.expiresAt)
+  );
+}
+
+function isPrintableString(value: unknown): value is string {
+  if (typeof value !== 'string') {
     return false;
   }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isNonBlankString(value: unknown): value is string {
+  return isPrintableString(value) && value.trim().length > 0;
+}
+
+function isHttpUrl(value: unknown): value is string {
   return (
-    typeof value.clientId === 'string' &&
-    value.clientId.length > 0 &&
-    typeof value.accessToken === 'string' &&
-    value.accessToken.length > 0 &&
-    typeof value.refreshToken === 'string' &&
-    value.refreshToken.length > 0 &&
-    typeof value.expiresAt === 'number' &&
-    Number.isFinite(value.expiresAt) &&
-    value.expiresAt > 0
+    isNonBlankString(value) &&
+    /^https?:\/\/(?:\[[0-9a-f:.]+\]|[^ /?#@:[\]\\]+)(?::\d{1,5})?(?:[/?#][^\\]*)?$/i.test(value)
   );
+}
+
+function isIpv4Literal(text: string): boolean {
+  const octets = text.split('.');
+  return (
+    octets.length === 4 &&
+    octets.every((octet) => /^(?:0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255)
+  );
+}
+
+function isIpv6Literal(text: string): boolean {
+  const halves = text.split('::');
+  if (halves.length > 2) {
+    return false;
+  }
+  const groups = halves.flatMap((half) => (half ? half.split(':') : []));
+  const tail = groups[groups.length - 1] ?? '';
+  const hasIpv4Tail = isIpv4Literal(tail) && text.endsWith(tail);
+  const hexGroups = hasIpv4Tail ? groups.slice(0, -1) : groups;
+  const width = hexGroups.length + (hasIpv4Tail ? 2 : 0);
+  return (
+    hexGroups.every((group) => /^[0-9a-f]{1,4}$/i.test(group)) &&
+    (halves.length === 2 ? width < 8 : width === 8)
+  );
+}
+
+function punycodeDigit(char: string): number {
+  return 'abcdefghijklmnopqrstuvwxyz0123456789'.indexOf(char.toLowerCase());
+}
+
+function isDecodedHostCodePoint(codePoint: number): boolean {
+  return (
+    codePoint >= 0xa0 &&
+    codePoint <= 0x10ffff &&
+    !(codePoint >= 0xd800 && codePoint <= 0xdfff) &&
+    String.fromCodePoint(codePoint).trim() !== ''
+  );
+}
+
+// RFC 3492 section 6.2 decoder for the text after "xn--". Every decoded code point is non-ASCII, and the literal
+// ASCII ones are already limited by isHostLabel, so only validity and length are tracked, not positions.
+function isValidPunycodeLabel(encoded: string): boolean {
+  const maxInt = 0x7fffffff;
+  let length = Math.max(encoded.lastIndexOf('-'), 0);
+  let pos = length > 0 ? length + 1 : 0;
+  if (pos >= encoded.length) {
+    return false;
+  }
+
+  let codePoint = 128;
+  let index = 0;
+  let bias = 72;
+  while (pos < encoded.length) {
+    const previousIndex = index;
+    let weight = 1;
+    for (let k = 36; ; k += 36) {
+      const digit = pos < encoded.length ? punycodeDigit(encoded.charAt(pos)) : -1;
+      pos += 1;
+      if (digit < 0 || digit > Math.floor((maxInt - index) / weight)) {
+        return false;
+      }
+      index += digit * weight;
+      const threshold = Math.min(Math.max(k - bias, 1), 26);
+      if (digit < threshold) {
+        break;
+      }
+      if (weight > Math.floor(maxInt / (36 - threshold))) {
+        return false;
+      }
+      weight *= 36 - threshold;
+    }
+
+    length += 1;
+    let delta = Math.floor((index - previousIndex) / (previousIndex === 0 ? 700 : 2));
+    delta += Math.floor(delta / length);
+    bias = 0;
+    for (; delta > 455; bias += 36) {
+      delta = Math.floor(delta / 35);
+    }
+    bias += Math.floor((36 * delta) / (delta + 38));
+
+    codePoint += Math.floor(index / length);
+    if (!isDecodedHostCodePoint(codePoint)) {
+      return false;
+    }
+    index = (index % length) + 1;
+  }
+  return true;
+}
+
+function isHostLabel(label: string): boolean {
+  return (
+    /^[a-z0-9_-]+$/i.test(label) &&
+    (!/^xn--/i.test(label) || isValidPunycodeLabel(label.slice(4)))
+  );
+}
+
+function isHostName(host: string): boolean {
+  const labels = host.replace(/\.$/, '').split('.');
+  const endsInNumber = /^(?:\d+|0x[0-9a-f]*)$/i.test(labels[labels.length - 1]);
+  return labels.every(isHostLabel) && (!endsInNumber || isIpv4Literal(host));
+}
+
+// React Native's URL class does not validate hosts and misreads "@" in paths as credentials, so this
+// parses the address directly. Keep in step with isServerUrl in LocalHttpServer.cpp.
+function isServerUrl(value: unknown): value is string {
+  if (!isPrintableString(value)) {
+    return false;
+  }
+  const match = /^https?:\/\/(?:\[([^\]/]*)\]|([^:/]*))(?::(\d{1,5}))?(?:\/[^ \\?#]*)?$/.exec(value);
+  if (!match) {
+    return false;
+  }
+  const [, ipv6, hostName, port] = match;
+  const hostIsValid = ipv6 === undefined ? isHostName(hostName) : isIpv6Literal(ipv6);
+  return hostIsValid && (port === undefined || (Number(port) > 0 && Number(port) <= 65535));
+}
+
+function isPositiveFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function isValidJellyfinShape(value: unknown): value is ProviderConfig {
+  return (
+    isRecord(value) &&
+    isServerUrl(value.serverUrl) &&
+    isNonBlankString(value.accessToken) &&
+    isNonBlankString(value.userId) &&
+    isNonBlankString(value.deviceId) &&
+    !('password' in value)
+  );
+}
+
+function isValidSubsonicShape(value: unknown): value is ProviderConfig {
+  return (
+    isRecord(value) &&
+    isServerUrl(value.serverUrl) &&
+    isNonBlankString(value.username) &&
+    isNonBlankString(value.password)
+  );
+}
+
+function isValidAppleShape(value: unknown): value is ProviderConfig {
+  return (
+    isRecord(value) &&
+    isNonBlankString(value.developerToken) &&
+    isNonBlankString(value.musicUserToken) &&
+    (value.storefront === undefined || isPrintableString(value.storefront)) &&
+    (value.expiresAt === undefined || isPositiveFiniteNumber(value.expiresAt))
+  );
+}
+
+function isBoundedRadioText(value: unknown): value is string {
+  return isNonBlankString(value) && value.length <= MAX_RADIO_TEXT_LENGTH;
+}
+
+function isValidRadioStation(value: unknown): boolean {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const optionalText = [value.genre, value.codec, value.country];
+  const optionalUrls = [value.favicon, value.homepage];
+  return (
+    isBoundedRadioText(value.id) &&
+    isBoundedRadioText(value.name) &&
+    isBoundedRadioText(value.streamUrl) &&
+    isHttpUrl(value.streamUrl) &&
+    optionalText.every(
+      (text) =>
+        text === undefined || (isPrintableString(text) && text.length <= MAX_RADIO_TEXT_LENGTH),
+    ) &&
+    optionalUrls.every((url) => url === undefined || (isBoundedRadioText(url) && isHttpUrl(url)))
+  );
+}
+
+function isBoundedArrayOf(value: unknown, isValidItem: (item: unknown) => boolean): boolean {
+  return Array.isArray(value) && value.length <= MAX_RADIO_ENTRIES && value.every(isValidItem);
+}
+
+function isValidRadioPrefsShape(value: unknown): value is ProviderConfig {
+  return (
+    isRecord(value) &&
+    (value.favorites === undefined || isBoundedArrayOf(value.favorites, isBoundedRadioText)) &&
+    (value.customStations === undefined ||
+      isBoundedArrayOf(value.customStations, isValidRadioStation))
+  );
+}
+
+const PROVIDER_CONFIG_VALIDATORS: Record<
+  StoredProviderId,
+  (value: unknown) => value is ProviderConfig
+> = {
+  jellyfin: isValidJellyfinShape,
+  subsonic: isValidSubsonicShape,
+  apple: isValidAppleShape,
+  radio: isValidRadioPrefsShape,
+};
+
+function isStoredProviderId(value: unknown): value is StoredProviderId {
+  return (
+    typeof value === 'string' &&
+    Object.prototype.hasOwnProperty.call(ALLOWED_PROVIDER_STORAGE_KEYS, value)
+  );
+}
+
+function isPairedProviderId(value: unknown): value is PairedProviderId {
+  return isStoredProviderId(value) && value !== 'radio';
+}
+
+function requiresFullEdition(type: unknown, payload: unknown): boolean {
+  return (
+    FULL_EDITION_MESSAGE_TYPES.includes(type) ||
+    (isRecord(payload) && FULL_EDITION_PROVIDERS.includes(payload.provider))
+  );
+}
+
+function isActiveProviderId(value: unknown): value is ActiveProviderId {
+  return VALID_ACTIVE_PROVIDERS.some((provider) => provider === value);
+}
+
+function readStoredProviderConfig(provider: StoredProviderId): ProviderConfig | null {
+  const parsed = parseStoredJson(
+    LocalHttpServer.readStorage(ALLOWED_PROVIDER_STORAGE_KEYS[provider]),
+  );
+  return PROVIDER_CONFIG_VALIDATORS[provider](parsed) ? parsed : null;
 }
 
 function sanitizeDiagnostics(raw: unknown): Record<string, unknown> {
@@ -167,7 +452,7 @@ function sanitizeDiagnostics(raw: unknown): Record<string, unknown> {
   };
 }
 
-export const App = () => {
+export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
   const mainWebRef = useRef<WebViewMethods | null>(null);
   const bridgeTokenRef = useRef<string | null>(null);
   const lastMediaEventRef = useRef<{key: string; ts: number}>({key: '', ts: 0});
@@ -184,6 +469,8 @@ export const App = () => {
   const [pairingExpiresAtMs, setPairingExpiresAtMs] = useState<number | null>(null);
   const [initialAuth, setInitialAuth] = useState<Record<string, unknown> | null>(null);
   const [initialDeviceName, setInitialDeviceName] = useState<string | undefined>(undefined);
+  const [providerConfigs, setProviderConfigs] = useState<ProviderConfigs>(EMPTY_PROVIDER_CONFIGS);
+  const [activeProvider, setActiveProvider] = useState<ActiveProviderId | null>(null);
   const [oauthUrl, setOauthUrl] = useState<string | null>(null);
   const [initialized, setInitialized] = useState(false);
 
@@ -207,14 +494,31 @@ export const App = () => {
 
     let savedAuth: Record<string, unknown> | null = null;
     let savedName: string | undefined;
+    let savedProviders = EMPTY_PROVIDER_CONFIGS;
+    let savedActiveProvider: ActiveProviderId | null = null;
     try {
-      const parsed = parseStoredJson(LocalHttpServer.readStorage('auth'));
-      if (isValidAuthShape(parsed)) {
-        savedAuth = parsed;
+      if (!appstoreEdition) {
+        const parsed = parseStoredJson(LocalHttpServer.readStorage('auth'));
+        if (isValidAuthShape(parsed)) {
+          savedAuth = parsed;
+        }
       }
       const rawName = LocalHttpServer.readStorage('deviceName');
       if (rawName && rawName.trim()) {
         savedName = rawName.trim();
+      }
+      savedProviders = {
+        jellyfin: readStoredProviderConfig('jellyfin'),
+        subsonic: readStoredProviderConfig('subsonic'),
+        apple: appstoreEdition ? null : readStoredProviderConfig('apple'),
+        radio: readStoredProviderConfig('radio'),
+      };
+      const rawActiveProvider = LocalHttpServer.readStorage(ACTIVE_PROVIDER_STORAGE_KEY);
+      if (
+        isActiveProviderId(rawActiveProvider) &&
+        !(appstoreEdition && FULL_EDITION_PROVIDERS.includes(rawActiveProvider))
+      ) {
+        savedActiveProvider = rawActiveProvider;
       }
     } catch (err) {
       console.warn('[VegaPulse][Storage] Read failed:', String(err));
@@ -235,6 +539,8 @@ export const App = () => {
     );
     setInitialAuth(savedAuth);
     setInitialDeviceName(savedName);
+    setProviderConfigs(savedProviders);
+    setActiveProvider(savedActiveProvider);
     setInitialized(true);
 
     if (!startResult.ok) {
@@ -249,12 +555,14 @@ export const App = () => {
         // Ignore shutdown errors
       }
     };
-  }, []);
+  }, [appstoreEdition]);
 
   const injectedBridgeScript = useMemo(() => {
     const bridgePayload = {
-      auth: initialAuth,
+      auth: appstoreEdition ? null : initialAuth,
       deviceName: initialDeviceName,
+      providers: providerConfigs,
+      activeProvider,
       bridgeToken,
       pairing: {
         serverUrl: serverInfo.ok ? APP_ORIGIN : null,
@@ -265,14 +573,33 @@ export const App = () => {
         isNativeHost: true,
       },
     };
-    return `if (window === window.top && window.location.origin === ${safeJsonForInlineScript(APP_ORIGIN)} && window.location.pathname !== '/spotify-embed.html') { window.__VEGA_BRIDGE__ = ${safeJsonForInlineScript(bridgePayload)}; } true;`;
-  }, [bridgeToken, initialAuth, initialDeviceName, pairingExpiresAtMs, pairingPin, serverInfo.ok]);
+    return runInAppDocument(
+      `window.__VEGA_BRIDGE__ = ${safeJsonForInlineScript(bridgePayload)};`,
+    );
+  }, [
+    activeProvider,
+    appstoreEdition,
+    bridgeToken,
+    initialAuth,
+    initialDeviceName,
+    pairingExpiresAtMs,
+    pairingPin,
+    providerConfigs,
+    serverInfo.ok,
+  ]);
 
   const notifyMainWebView = useCallback((scriptBody: string) => {
-    mainWebRef.current?.injectJavaScript(
-      `if (window === window.top && window.location.origin === ${safeJsonForInlineScript(APP_ORIGIN)} && window.location.pathname !== '/spotify-embed.html') { ${scriptBody} } true;`,
-    );
+    mainWebRef.current?.injectJavaScript(runInAppDocument(scriptBody));
   }, []);
+
+  const notifyHostError = useCallback(
+    (message: string) => {
+      notifyMainWebView(
+        `window.__onVegaHostError && window.__onVegaHostError(${safeJsonForInlineScript(message)});`,
+      );
+    },
+    [notifyMainWebView],
+  );
 
   const deliverOAuthCallback = useCallback(
     (payload: OAuthCallbackPayload) => {
@@ -295,16 +622,44 @@ export const App = () => {
           return;
         }
         const parsed = parseStoredJson(pairedRaw);
+        if (
+          appstoreEdition &&
+          (isValidAuthShape(parsed) || FULL_EDITION_PROVIDERS.includes(parsed?.provider))
+        ) {
+          console.warn('[VegaPulse][Pair] Rejected a music source this edition does not include');
+          notifyHostError('This edition of VegaPulse does not include that music source.');
+          return;
+        }
         if (!isValidAuthShape(parsed)) {
-          console.error('[VegaPulse][Pair] Rejected invalid auth payload');
+          const provider = parsed?.provider;
+          const auth = parsed?.auth;
+          if (!isPairedProviderId(provider) || !PROVIDER_CONFIG_VALIDATORS[provider](auth)) {
+            console.error('[VegaPulse][Pair] Rejected invalid auth payload');
+            return;
+          }
+          if (
+            !LocalHttpServer.writeStorage(
+              ALLOWED_PROVIDER_STORAGE_KEYS[provider],
+              JSON.stringify(auth),
+            )
+          ) {
+            console.error(`[VegaPulse][Pair] Failed to persist paired ${provider} credentials`);
+            notifyHostError(`Unable to save ${provider} credentials to device storage.`);
+            return;
+          }
+          setProviderConfigs((prev) => ({...prev, [provider]: auth}));
+          setPairingPin(null);
+          setPairingExpiresAtMs(null);
+          notifyMainWebView(
+            `window.__onVegaProviderPaired && window.__onVegaProviderPaired(${safeJsonForInlineScript({provider, auth})});`,
+          );
+          console.info(`[VegaPulse][Pair] Persisted and delivered paired ${provider} credentials`);
           return;
         }
         const persisted = LocalHttpServer.writeStorage('auth', JSON.stringify(parsed));
         if (!persisted) {
           console.error('[VegaPulse][Pair] Failed to persist paired session');
-          notifyMainWebView(
-            `window.__onVegaHostError && window.__onVegaHostError(${safeJsonForInlineScript('Unable to save Spotify session to device storage.')});`,
-          );
+          notifyHostError('Unable to save Spotify session to device storage.');
           return;
         }
         setInitialAuth(parsed);
@@ -319,7 +674,7 @@ export const App = () => {
       }
     }, 1500);
     return () => clearInterval(timer);
-  }, [notifyMainWebView, serverInfo.ok]);
+  }, [appstoreEdition, notifyHostError, notifyMainWebView, serverInfo.ok]);
 
   // Forward hardware Fire TV remote media keys (and allow Back to dismiss isolated OAuth modal)
   const handleTvEvent = useCallback(
@@ -405,6 +760,10 @@ export const App = () => {
           console.warn('[VegaPulse][Security] Rejected message with invalid bridge token');
           return;
         }
+        if (appstoreEdition && requiresFullEdition(msg.type, msg.payload)) {
+          console.warn('[VegaPulse][Security] Rejected a message this edition does not support');
+          return;
+        }
         switch (msg.type) {
           case 'READY':
             break;
@@ -420,9 +779,7 @@ export const App = () => {
             const ok = LocalHttpServer.writeStorage('auth', JSON.stringify(candidate));
             if (!ok) {
               console.error('[VegaPulse][Auth] Failed to persist session');
-              notifyMainWebView(
-                `window.__onVegaHostError && window.__onVegaHostError(${safeJsonForInlineScript('Unable to persist Spotify session.')});`,
-              );
+              notifyHostError('Unable to persist Spotify session.');
               return;
             }
             setInitialAuth(candidate);
@@ -438,6 +795,59 @@ export const App = () => {
             console.info('[VegaPulse][Auth] Cleared stored session');
             break;
           }
+          case 'PROVIDER_SAVE': {
+            const data = isRecord(msg.payload) ? msg.payload : {};
+            const {provider, config} = data;
+            if (!isStoredProviderId(provider)) {
+              console.warn('[VegaPulse][Provider] Rejected PROVIDER_SAVE for unknown provider');
+              return;
+            }
+            if (!PROVIDER_CONFIG_VALIDATORS[provider](config)) {
+              console.warn(`[VegaPulse][Provider] Rejected invalid ${provider} settings`);
+              notifyHostError(`Unable to save ${provider} settings because they are invalid.`);
+              return;
+            }
+            const ok = LocalHttpServer.writeStorage(
+              ALLOWED_PROVIDER_STORAGE_KEYS[provider],
+              JSON.stringify(config),
+            );
+            if (!ok) {
+              console.error(`[VegaPulse][Provider] Failed to persist ${provider} settings`);
+              notifyHostError(`Unable to save ${provider} settings to device storage.`);
+              return;
+            }
+            setProviderConfigs((prev) => ({...prev, [provider]: config}));
+            console.info(`[VegaPulse][Provider] Saved ${provider} settings to private storage`);
+            break;
+          }
+          case 'PROVIDER_CLEAR': {
+            const provider = isRecord(msg.payload) ? msg.payload.provider : undefined;
+            if (!isStoredProviderId(provider)) {
+              console.warn('[VegaPulse][Provider] Rejected PROVIDER_CLEAR for unknown provider');
+              return;
+            }
+            const ok = LocalHttpServer.deleteStorage(ALLOWED_PROVIDER_STORAGE_KEYS[provider]);
+            if (!ok) {
+              console.error(`[VegaPulse][Provider] Failed to delete ${provider} settings`);
+              notifyHostError(`Unable to remove ${provider} settings from device storage.`);
+            }
+            setProviderConfigs((prev) => ({...prev, [provider]: null}));
+            break;
+          }
+          case 'ACTIVE_PROVIDER_SAVE': {
+            const provider = isRecord(msg.payload) ? msg.payload.provider : undefined;
+            if (!isActiveProviderId(provider)) {
+              console.warn('[VegaPulse][Provider] Rejected unknown active provider');
+              return;
+            }
+            if (!LocalHttpServer.writeStorage(ACTIVE_PROVIDER_STORAGE_KEY, provider)) {
+              console.error('[VegaPulse][Provider] Failed to persist active provider');
+              notifyHostError('Unable to save the active music source to device storage.');
+              return;
+            }
+            setActiveProvider(provider);
+            break;
+          }
           case 'DEVICE_NAME_SAVE': {
             const data = msg.payload as {deviceName?: string} | undefined;
             if (data?.deviceName && typeof data.deviceName === 'string') {
@@ -446,9 +856,7 @@ export const App = () => {
                 const ok = LocalHttpServer.writeStorage('deviceName', cleaned);
                 if (!ok) {
                   console.error('[VegaPulse][Storage] Failed to persist device name');
-                  notifyMainWebView(
-                    `window.__onVegaHostError && window.__onVegaHostError(${safeJsonForInlineScript('Unable to save speaker name to device storage.')});`,
-                  );
+                  notifyHostError('Unable to save speaker name to device storage.');
                 } else {
                   setInitialDeviceName(cleaned);
                 }
@@ -501,7 +909,7 @@ export const App = () => {
         console.warn('[VegaPulse][WebMsg] Ignored non-JSON bridge message');
       }
     },
-    [notifyMainWebView],
+    [appstoreEdition, notifyHostError, notifyMainWebView],
   );
 
   const handleSslError = useCallback((error: SslErrorData, callback?: OnSslErrorCallback) => {

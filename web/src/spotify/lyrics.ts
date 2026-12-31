@@ -9,7 +9,7 @@ export interface TrackLyrics {
   instrumental: boolean;
   synced: LyricLine[];
   plain: string | null;
-  source: 'lrclib' | 'demo';
+  source: 'lrclib' | 'demo' | 'jellyfin' | 'subsonic';
 }
 
 const LRCLIB_GET_URL = 'https://lrclib.net/api/get';

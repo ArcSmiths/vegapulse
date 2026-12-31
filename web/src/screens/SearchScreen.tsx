@@ -1,3 +1,4 @@
+import type { MusicProviderId } from '../providers/types';
 import { useEffect, useState } from 'react';
 import { Delete, Space, Trash2 } from 'lucide-react';
 import { MediaCard } from '../components/MediaCard';
@@ -5,6 +6,9 @@ import type { CollectionRef, SpotifySearchResults, SpotifyTrack } from '../spoti
 import { formatDuration } from '../utils/ambientColor';
 
 interface SearchScreenProps {
+  activeProvider: MusicProviderId | null;
+  providerLabel: string;
+  supportsFavorites: boolean;
   onSearch: (query: string) => Promise<SpotifySearchResults>;
   onPlayTrack: (track: SpotifyTrack, list: SpotifyTrack[]) => void;
   onOpenCollection: (collection: CollectionRef) => void;
@@ -13,10 +17,13 @@ interface SearchScreenProps {
 const KEYS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.split('');
 
 export function SearchScreen({
+  activeProvider,
+  providerLabel,
   onSearch,
   onPlayTrack,
   onOpenCollection,
 }: SearchScreenProps) {
+  const radio = activeProvider === 'radio';
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SpotifySearchResults>({
     tracks: [],
@@ -69,7 +76,7 @@ export function SearchScreen({
     <div>
       <header className="screen-header">
         <div>
-          <div className="screen-eyebrow">Discover</div>
+          <div className="screen-eyebrow">{providerLabel}</div>
           <h1 className="screen-title">Search</h1>
         </div>
       </header>
@@ -81,7 +88,7 @@ export function SearchScreen({
             data-focusable="true"
             data-focus-left="nav-search"
             className="search-input-box"
-            placeholder="Songs, albums, playlists..."
+            placeholder={radio ? 'Station name or genre...' : 'Songs, albums, playlists...'}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -138,23 +145,25 @@ export function SearchScreen({
           {!query.trim() ? (
             <div className="empty-state" style={{ padding: '72px 36px' }}>
               <div style={{ fontSize: 24, fontWeight: 700, color: 'var(--text-primary)', marginBottom: 8 }}>
-                Find tracks, albums, and playlists
+                {radio ? 'Find a radio station' : 'Find tracks, albums, and playlists'}
               </div>
               <div style={{ fontSize: 16 }}>
                 Use your Fire TV D-pad on the keypad or type with a connected keyboard.
               </div>
             </div>
           ) : loading ? (
-            <div className="empty-state">Searching Spotify for &ldquo;{query}&rdquo;...</div>
+            <div className="empty-state">
+              Searching {providerLabel} for &ldquo;{query}&rdquo;...
+            </div>
           ) : !hasResults ? (
             <div className="empty-state">No matches found for &ldquo;{query}&rdquo;.</div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 32 }}>
               {results.tracks.length > 0 && (
                 <section>
-                  <h2 className="section-heading">Tracks</h2>
+                  <h2 className="section-heading">{radio ? 'Stations' : 'Tracks'}</h2>
                   <div className="track-list">
-                    {results.tracks.slice(0, 8).map((track, idx) => (
+                    {(radio ? results.tracks : results.tracks.slice(0, 8)).map((track, idx) => (
                       <button
                         key={track.id}
                         type="button"
@@ -173,7 +182,9 @@ export function SearchScreen({
                           <div className="track-artist">{track.artists.map((a) => a.name).join(', ')}</div>
                         </div>
                         <div className="track-album">{track.album.name}</div>
-                        <div className="track-duration">{formatDuration(track.duration_ms)}</div>
+                        <div className="track-duration">
+                          {radio ? 'LIVE' : formatDuration(track.duration_ms)}
+                        </div>
                       </button>
                     ))}
                   </div>
@@ -183,7 +194,10 @@ export function SearchScreen({
               {results.albums.length > 0 && (
                 <section>
                   <h2 className="section-heading">Albums</h2>
-                  <div className="card-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))' }}>
+                  <div
+                    className="card-grid"
+                    style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))' }}
+                  >
                     {results.albums.slice(0, 6).map((album) => (
                       <MediaCard
                         key={album.id}
@@ -209,7 +223,10 @@ export function SearchScreen({
               {results.playlists.length > 0 && (
                 <section>
                   <h2 className="section-heading">Playlists</h2>
-                  <div className="card-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))' }}>
+                  <div
+                    className="card-grid"
+                    style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))' }}
+                  >
                     {results.playlists.slice(0, 6).map((pl) => (
                       <MediaCard
                         key={pl.id}

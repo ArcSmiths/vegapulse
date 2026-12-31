@@ -59,7 +59,7 @@ Rather than monkey-patching `document.createElement` or `HTMLIFrameElement.proto
 
 1. **Same-origin host page (`web/public/spotify-embed.html`):** Loads `https://sdk.scdn.co/embedded/index.js` directly under the loopback origin (`http://127.0.0.1:18888`).
 2. **Strict `postMessage` authentication:** Inbound messages are dropped unless `event.source === iframe.contentWindow && event.origin === window.location.origin && event.data.type === 'SP_MESSAGE'`. Outbound frames always pass `window.location.origin` as `targetOrigin` (never `"*"`).
-3. **Host bridge isolation (`vega-app/src/App.tsx`):** Both `injectedJavaScriptBeforeContentLoaded` and `notifyMainWebView` check `window === window.top && window.location.origin === APP_ORIGIN && window.location.pathname !== '/spotify-embed.html'`, ensuring the per-launch `bridgeToken` and native callbacks are never injected into subframes.
+3. **Host bridge isolation (`vega-app/src/App.tsx`):** Both `injectedJavaScriptBeforeContentLoaded` and `notifyMainWebView` check `window === window.top && window.location.origin === APP_ORIGIN && window.location.pathname === '/'`, ensuring the per-launch `bridgeToken` and native callbacks are never injected into subframes or alternate document paths.
 4. **Deferred `INIT` and failure hygiene:** `INIT` is sent inside `connect()` only after event listeners are attached. Both async rejections and synchronous throws in `getAccessToken()` route through a shared `handleTokenFailure` path that tears down the iframe, clears `sdkReady` / `deviceId` / `audioActivated`, and preserves the `auth_token_error` diagnostic.
 5. **Unchanged desktop path:** Standard browsers continue to load the unmodified `https://sdk.scdn.co/spotify-player.js`.
 
@@ -73,6 +73,8 @@ Because `LocalHttpServer` runs in-process on the device and stores OAuth session
 - Persists credentials under `/data/vegapulse` (`0700` dir, `0600` exclusive temp file, `fsync` + atomic `rename` + directory `fsync` on both writes and deletes, including `ENOENT` retry sync).
 - Generates a single-use CSPRNG 6-digit pairing PIN (with 10-failure lockout and rotation) and a per-launch 128-bit CSPRNG `bridgeToken`.
 - Verified continuously via a standalone native test suite (`npm --prefix vega-local-server run test:native`) compiled under **AddressSanitizer** and **UndefinedBehaviorSanitizer** (`LeakSanitizer` enabled on Linux CI).
+
+The hardened TurboModule is also extracted as a standalone reusable package: [ArcSmiths/vega-local-server](https://github.com/ArcSmiths/vega-local-server).
 
 ## Takeaways for Vega OS Builders
 

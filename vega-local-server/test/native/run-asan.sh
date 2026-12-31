@@ -20,20 +20,30 @@ if [ "$(uname -s)" = "Linux" ]; then
   export ASAN_OPTIONS="${ASAN_FLAGS:+${ASAN_FLAGS}:}detect_leaks=1"
 fi
 
-"$CXX_BIN" \
-  -std=c++17 \
-  -O1 \
-  -g \
-  -Wall \
-  -Wextra \
-  -fsanitize=address,undefined \
-  -fno-sanitize-recover=undefined \
-  -fno-omit-frame-pointer \
-  -DVEGAPULSE_NATIVE_TEST \
-  -pthread \
-  -I"$TMP_DIR" \
-  "$TMP_DIR/LocalHttpServer.cpp" \
-  "$SCRIPT_DIR/local_http_server_test.cpp" \
-  -o "$TMP_DIR/local_http_server_test"
+run_suite() {
+  local edition="$1"
+  shift
+  echo "Native suite: $edition edition"
+  "$CXX_BIN" \
+    -std=c++17 \
+    -O1 \
+    -g \
+    -Wall \
+    -Wextra \
+    -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined \
+    -fno-omit-frame-pointer \
+    -DVEGAPULSE_NATIVE_TEST \
+    "-DVEGA_LOCAL_SERVER_STORAGE_DIR=\"$TMP_DIR/compiled-storage\"" \
+    -pthread \
+    "$@" \
+    -I"$TMP_DIR" \
+    "$TMP_DIR/LocalHttpServer.cpp" \
+    "$SCRIPT_DIR/local_http_server_test.cpp" \
+    -o "$TMP_DIR/local_http_server_test"
 
-"$TMP_DIR/local_http_server_test"
+  "$TMP_DIR/local_http_server_test"
+}
+
+run_suite standard
+run_suite Appstore -DVEGA_LOCAL_SERVER_APPSTORE_EDITION=1

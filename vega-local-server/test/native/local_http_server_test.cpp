@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using LocalHttpServerTurboModule::LocalHttpServer;
@@ -156,6 +157,17 @@ void testStaticAndFraming(int port) {
   HttpResp embedResp = httpGet(port, "/spotify-embed.html");
   CHECK(embedResp.status == 200);
   CHECK(embedResp.body.find("EMBED_OK") != std::string::npos);
+  CHECK(httpGet(port, "/spotify-embed.html?v=1").status == 200);
+
+  for (const char* alias : {"/%73potify-embed.html", "//spotify-embed.html", "/./spotify-embed.html",
+                            "/spotify-embed%2Ehtml", "/%2Fspotify-embed.html", "/assets/../spotify-embed.html",
+                            "/embed-alias.html", "/embed-alias"}) {
+    HttpResp aliasResp = httpGet(port, alias);
+    CHECK(aliasResp.status == 404 || aliasResp.status == 400);
+    CHECK(aliasResp.body.find("EMBED_OK") == std::string::npos);
+  }
+  CHECK(httpGet(port, "/%73potify-embed.html").status == 404);
+  CHECK(httpGet(port, "//spotify-embed.html").status == 404);
 
   HttpResp spaResp = httpGet(port, "/library/playlists");
   CHECK(spaResp.status == 200);
@@ -198,6 +210,36 @@ void testStaticAndFraming(int port) {
   CHECK(nonDigitCl.status == 400);
 }
 
+void testIndexSymlinkContainment(const std::string& base) {
+  const std::string webRoot = base + "/web-symlink";
+  const std::string indexPath = webRoot + "/index.html";
+  const std::string outsidePath = base + "/outside.html";
+  CHECK(mkdir(webRoot.c_str(), 0700) == 0);
+  writeTextFile(outsidePath, "OUTSIDE_SECRET");
+  writeTextFile(webRoot + "/real-index.html", "INSIDE_INDEX");
+
+  auto expectBoth = [&](int status, const std::string& body) {
+    int port = pickEphemeralPort();
+    LocalHttpServer server;
+    CHECK(containsJsonBoolTrue(server.startServer(port, webRoot), "ok"));
+    for (const char* target : {"/", "/missing/route"}) {
+      HttpResp resp = httpGet(port, target);
+      CHECK(resp.status == status);
+      CHECK(resp.body == body);
+    }
+    server.stopServer();
+  };
+
+  CHECK(symlink(outsidePath.c_str(), indexPath.c_str()) == 0);
+  expectBoth(404, "Not found");
+
+  CHECK(unlink(indexPath.c_str()) == 0);
+  expectBoth(404, "Not found");
+
+  CHECK(symlink("real-index.html", indexPath.c_str()) == 0);
+  expectBoth(200, "INSIDE_INDEX");
+}
+
 void testDiagnostics(LocalHttpServer& server, int port) {
   server.setDiagnostics(R"({"sdkReady":true,"deviceId":"dev-1"})");
   HttpResp diag = httpGet(port, "/api/diag");
@@ -205,6 +247,117 @@ void testDiagnostics(LocalHttpServer& server, int port) {
   CHECK(diag.body == R"({"sdkReady":true,"deviceId":"dev-1"})");
 }
 
+std::string rotatePin(LocalHttpServer& server) {
+  std::string rotated = server.rotatePairingPin();
+  CHECK(containsJsonBoolTrue(rotated, "ok"));
+  std::string pin = extractJsonString(rotated, "pin");
+  CHECK(pin.size() == 6);
+  return pin;
+}
+
+std::string pairBody(const std::string& pin, const std::string& providerJson, const std::string& auth) {
+  return R"({"pin":")" + pin + R"(","provider":)" + providerJson + R"(,"auth":)" + auth + "}";
+}
+
+void expectPaired(LocalHttpServer& server, int port, const std::string& provider,
+                  const std::string& auth) {
+  std::string pin = rotatePin(server);
+  HttpResp resp = httpPostJson(port, "/api/pair", pairBody(pin, "\"" + provider + "\"", auth), pin);
+  CHECK(resp.status == 200);
+  CHECK(resp.body == R"({"ok":true})");
+  CHECK(server.consumePairedAuth() == R"({"provider":")" + provider + R"(","auth":)" + auth + "}");
+  CHECK(server.consumePairedAuth().empty());
+  CHECK(httpPostJson(port, "/api/pair", pairBody(pin, "\"" + provider + "\"", auth)).status == 403);
+}
+
+std::string jellyfinWithUrl(const std::string& url) {
+  return R"({"serverUrl":")" + url + R"(","accessToken":"t","userId":"u","deviceId":"d"})";
+}
+
+void testServerUrlValidation(LocalHttpServer& server, int port) {
+  for (const char* url : {"http://nas", "http://nas:4533/", "https://[fd00::1]:8920/jellyfin", "http://nas/a@b",
+                          "http://nas:1", "http://nas:65535", "http://nas.local.", "http://my_nas-1.lan/a:b/",
+                          "http://[::1]", "http://[::ffff:192.168.1.20]:8096", "http://192.168.1.20",
+                          "http://xn--bcher-kva.example", "http://XN--BCHER-KVA.example:4533/music",
+                          "https://xn--nxasmq6b.example", "http://xn--80ak6aa92e.com", "http://music.xn--p1ai.",
+                          "http://xn--ls8h.example"}) {
+    expectPaired(server, port, "jellyfin", jellyfinWithUrl(url));
+  }
+
+  std::string pin = rotatePin(server);
+  auto expectRejected = [&](const std::string& body) {
+    CHECK(httpPostJson(port, "/api/pair", body).status == 400);
+    CHECK(server.consumePairedAuth().empty());
+  };
+  for (const char* url : {"", "nas:8096", "ftp://nas", "javascript:alert(1)", "file:///etc/passwd", "http:/nas",
+                          "http://", "https://", "http:///path", "http://?q", "http://#f", "http://:8096",
+                          "http://nas:", "http://nas:port", "http://nas:123456", "http://user:pw@nas", "http://@nas",
+                          " http://nas", "http://na s", R"(http://nas/\\x)", R"(http://nas\\@evil)",
+                          R"(http://nas/\r\nX: y)", R"(http://nas/\u007f)",
+                          "http://[]", "http://[::1", "http://[::1]x", "http://[zz]", "http://nas.local?x=1",
+                          "http://nas.local/#frag", "http://nas.local#frag", "http://nas/?", "http://nas:0",
+                          "http://nas:00000", "http://nas:65536", "http://nas:99999", "http://nas:-1", "http://nas:+80",
+                          "http://nas:80:80", "http://[a]", "http://[:]", "http://[:::]", "http://[1:2:3:4:5:6:7]",
+                          "http://[1:2:3:4:5:6:7:8:9]", "http://[1::2::3]", "http://[12345::]", "http://[fe80::1%25en0]",
+                          "http://[::1.2.3]", "http://[::1.2.3.256]", "http://[1.2.3.4]", "http://[::1]:",
+                          "http://[::1]:0", "http://[::1]8096", "http://[[::1]]", "http://]", "http://na]s", "http://na[s",
+                          "http://nas]:80", "http://::1", "http://fd00::1", "http://user@nas", "http://user:80@nas",
+                          "http://user:pw@[::1]", "http://.", "http://a..b", "http://.nas", "http://na%73",
+                          "http://na<s", "http://na|s", "http://n\u00e4s", "http://nas\u3000", "http://256.1.1.1",
+                          "http://1.2.3", "http://1.2.3.4.5", "http://nas.80", "http://nas.0x1f", "http://01.2.3.4", "http://[::01.2.3.4]",
+                          "HTTP://nas", "   ", R"(http://nas\t)", R"(http://n\u0000as)",
+                          "http://xn--", "http://xn--/", "http://xn--a", "http://xn--a/", "http://XN--A", "http://xn---",
+                          "http://xn--abc-", "http://xn--ab_c", "http://xn--9999999999",
+                          "http://xn--99999999999999999999", "http://xn--bcher-kv", "http://xn--6a", "http://xn--p6j",
+                          "http://xn--ib9b", "http://xn--zy0c", "http://nas.xn--a.example", "http://nas.xn--a."}) {
+    expectRejected(pairBody(pin, R"("jellyfin")", jellyfinWithUrl(url)));
+    expectRejected(pairBody(
+        pin, R"("subsonic")", std::string(R"({"serverUrl":")") + url + R"(","username":"u","password":"p"})"));
+  }
+
+  CHECK(httpPostJson(port, "/api/pair", pairBody(pin, R"("jellyfin")", jellyfinWithUrl("http://nas"))).status == 200);
+  CHECK(!server.consumePairedAuth().empty());
+}
+
+#if defined(VEGA_LOCAL_SERVER_APPSTORE_EDITION) && VEGA_LOCAL_SERVER_APPSTORE_EDITION
+void testAppstorePairing(LocalHttpServer& server, int port) {
+  const std::string apple = R"({"developerToken":"dev.jwt.sig","musicUserToken":"mut-1"})";
+  const std::string jellyfin = jellyfinWithUrl("http://192.168.1.20:8096");
+  const std::string subsonic = R"({"serverUrl":"https://music.example.com","username":"listener","password":"pw"})";
+
+  const std::string pin = rotatePin(server);
+  auto expectUnsupported = [&](const std::string& body, const std::string& pinHeader) {
+    HttpResp resp = httpPostJson(port, "/api/pair", body, pinHeader);
+    CHECK(resp.status == 400);
+    CHECK(resp.body == R"({"ok":false,"error":"Unsupported provider"})");
+    CHECK(server.consumePairedAuth().empty());
+  };
+  // More wrong-PIN attempts than the lockout allows, to prove the provider is rejected before the PIN is read.
+  const std::string wrongPin = pin == "000000" ? "111111" : "000000";
+  for (int attempt = 0; attempt < 12; attempt++) {
+    const std::string& bodyPin = attempt == 0 ? pin : wrongPin;
+    const std::string pinHeader = attempt == 0 ? pin : "";
+    expectUnsupported(R"({"pin":")" + bodyPin + R"(","auth":)" + validAuthJson() + "}", pinHeader);
+    expectUnsupported(pairBody(bodyPin, R"("")", validAuthJson()), pinHeader);
+    expectUnsupported(pairBody(bodyPin, R"("spotify")", validAuthJson()), pinHeader);
+    expectUnsupported(pairBody(bodyPin, R"("\u0073potify")", validAuthJson()), pinHeader);
+    expectUnsupported(pairBody(bodyPin, R"("apple")", apple), pinHeader);
+  }
+  CHECK(httpPostJson(port, "/api/pair", pairBody(pin, R"("jellyfin")", jellyfin)).status == 200);
+  CHECK(!server.consumePairedAuth().empty());
+
+  expectPaired(server, port, "jellyfin", jellyfin);
+  expectPaired(server, port, "subsonic", subsonic);
+
+  const std::string lockedPin = rotatePin(server);
+  const std::string lockoutPin = lockedPin == "000000" ? "111111" : "000000";
+  for (int attempt = 0; attempt < 10; attempt++) {
+    CHECK(httpPostJson(port, "/api/pair", pairBody(lockoutPin, R"("subsonic")", subsonic)).status == 403);
+  }
+  CHECK(httpPostJson(port, "/api/pair", pairBody(lockedPin, R"("subsonic")", subsonic)).status == 429);
+  CHECK(server.consumePairedAuth().empty());
+}
+#else
 void testPairingAndJsonValidation(LocalHttpServer& server, int port, const std::string& initialPin) {
   // Invalid raw UTF-8 sequences inside an otherwise valid auth object must be rejected with 400.
   auto authWithClientId = [](const std::string& cid) {
@@ -275,6 +428,160 @@ void testPairingAndJsonValidation(LocalHttpServer& server, int port, const std::
   CHECK(!server.consumePairedAuth().empty());
 }
 
+void testMultiProviderPairing(LocalHttpServer& server, int port) {
+  const std::string apple =
+      R"({"developerToken":"dev.jwt.sig","musicUserToken":"mut-1","storefront":"us","expiresAt":1893456000000})";
+  const std::string appleMinimal = R"({"developerToken":"dev.jwt.sig","musicUserToken":"mut-1"})";
+  const std::string jellyfin =
+      R"({"serverUrl":"http://192.168.1.20:8096","accessToken":"jf-tok","userId":"u-1","deviceId":"d-1"})";
+  const std::string subsonic =
+      R"({"serverUrl":"https://music.example.com/navidrome","username":"listener","password":"p\u00e4ss \"word\""})";
+
+  expectPaired(server, port, "apple", apple);
+  expectPaired(server, port, "apple", appleMinimal);
+  expectPaired(server, port, "jellyfin", jellyfin);
+  expectPaired(server, port, "subsonic", subsonic);
+
+  // An explicit "spotify" provider keeps the legacy raw auth contract.
+  std::string spotifyPin = rotatePin(server);
+  CHECK(httpPostJson(port, "/api/pair", pairBody(spotifyPin, R"("spotify")", validAuthJson())).status == 200);
+  CHECK(server.consumePairedAuth() == validAuthJson());
+
+  // Every rejection below must return 400, deliver nothing, and leave the PIN usable.
+  std::string pin = rotatePin(server);
+  auto expectRejected = [&](const std::string& body) {
+    CHECK(httpPostJson(port, "/api/pair", body).status == 400);
+    CHECK(server.consumePairedAuth().empty());
+  };
+
+  for (const char* provider : {R"("tidal")", R"("")", R"("Apple")", R"("apple ")", R"("radio")",
+                               R"("apple\u0000")", "1", "null", "true", R"(["apple"])", R"({"id":"apple"})"}) {
+    expectRejected(pairBody(pin, provider, apple));
+    expectRejected(pairBody(pin, provider, validAuthJson()));
+  }
+  expectRejected(R"({"pin":")" + pin + R"(","provider":"apple","provider":"spotify","auth":)" + apple + "}");
+  expectRejected(R"({"pin":")" + pin + R"(","provider":"apple"})");
+  expectRejected(pairBody(pin, R"("apple")", R"("token")"));
+  expectRejected(pairBody(pin, R"("apple")", "{}"));
+
+  // Credentials must match the declared provider.
+  expectRejected(pairBody(pin, R"("apple")", validAuthJson()));
+  expectRejected(pairBody(pin, R"("jellyfin")", subsonic));
+  expectRejected(pairBody(pin, R"("spotify")", apple));
+  expectRejected(R"({"pin":")" + pin + R"(","auth":)" + apple + "}");
+
+  for (const char* auth : {
+           R"({"developerToken":"d"})",
+           R"({"musicUserToken":"m"})",
+           R"({"developerToken":"","musicUserToken":"m"})",
+           R"({"developerToken":"d","musicUserToken":7})",
+           R"({"developerToken":"d","musicUserToken":"a\nb"})",
+           R"({"developerToken":"d","musicUserToken":"m","storefront":1})",
+           R"({"developerToken":"d","musicUserToken":"m","storefront":null})",
+           R"({"developerToken":"d","musicUserToken":"m","expiresAt":0})",
+           R"({"developerToken":"d","musicUserToken":"m","expiresAt":-5})",
+           R"({"developerToken":"d","musicUserToken":"m","expiresAt":1e999})",
+           R"({"developerToken":"d","musicUserToken":"m","expiresAt":"1893456000000"})",
+           R"({"developerToken":"d","developerToken":"e","musicUserToken":"m"})",
+           R"({"developerToken":"d","musicUserToken":"m","extra":{"a":1,"\u0061":2}})",
+           R"({"developerToken":"d","musicUserToken":"m","extra":[{"n":{"k":1,"k":2}}]})",
+       }) {
+    expectRejected(pairBody(pin, R"("apple")", auth));
+  }
+
+  for (const char* auth : {
+           R"({"accessToken":"t","userId":"u","deviceId":"d"})",
+           R"({"serverUrl":"http://nas","userId":"u","deviceId":"d"})",
+           R"({"serverUrl":"http://nas","accessToken":"t","deviceId":"d"})",
+           R"({"serverUrl":"http://nas","accessToken":"t","userId":"u"})",
+           R"({"serverUrl":"http://nas","accessToken":"t","userId":"u","deviceId":""})",
+       }) {
+    expectRejected(pairBody(pin, R"("jellyfin")", auth));
+  }
+
+  for (const char* auth : {
+           R"({"username":"u","password":"p"})",
+           R"({"serverUrl":"http://nas","password":"p"})",
+           R"({"serverUrl":"http://nas","username":"u"})",
+           R"({"serverUrl":"http://nas","username":"u","password":""})",
+           R"({"serverUrl":"http://nas","username":"u","password":"a\u0000b"})",
+           R"({"serverUrl":"ftp://nas","username":"u","password":"p"})",
+       }) {
+    expectRejected(pairBody(pin, R"("subsonic")", auth));
+  }
+
+  // Blank and control-character credentials are rejected for every required string of every provider.
+  struct RequiredFields {
+    const char* provider;
+    std::vector<std::pair<std::string, std::string>> fields;
+    const char* suffix;
+  };
+  const RequiredFields requiredFields[] = {
+      {"spotify", {{"clientId", "c"}, {"accessToken", "a"}, {"refreshToken", "r"}}, R"(,"expiresAt":1893456000000)"},
+      {"apple", {{"developerToken", "d"}, {"musicUserToken", "m"}}, ""},
+      {"jellyfin", {{"serverUrl", "http://nas"}, {"accessToken", "t"}, {"userId", "u"}, {"deviceId", "d"}}, ""},
+      {"subsonic", {{"serverUrl", "http://nas"}, {"username", "u"}, {"password", "p"}}, ""},
+  };
+  for (const RequiredFields& entry : requiredFields) {
+    for (const auto& target : entry.fields) {
+      for (const char* invalid : {"", " ", "   ", R"(\t)", R"( \n )", R"(\u00a0)", R"(\u3000\ufeff \u2028)", "\u2003",
+                                  R"(a\u0000)", R"(a\r\nX-Evil: 1)", R"(a\u007f)"}) {
+        std::string auth = "{";
+        for (const auto& field : entry.fields) {
+          const bool isTarget = field.first == target.first;
+          auth += (auth.size() > 1 ? ",\"" : "\"") + field.first + R"(":")" + (isTarget ? invalid : field.second) + "\"";
+        }
+        auth += std::string(entry.suffix) + "}";
+        expectRejected(pairBody(pin, std::string("\"") + entry.provider + "\"", auth));
+      }
+    }
+  }
+  expectRejected(R"({"pin":")" + pin +
+                 R"(","auth":{"clientId":" ","accessToken":"a","refreshToken":"r","expiresAt":1893456000000}})");
+
+  // Jellyfin passwords are exchanged for a token by the companion and must never reach the TV.
+  for (const char* password : {R"("password":"pw")", R"("password":"")", R"("password":null)", R"("\u0070assword":"pw")"}) {
+    expectRejected(pairBody(pin, R"("jellyfin")", jellyfin.substr(0, jellyfin.size() - 1) + "," + password + "}"));
+  }
+
+  for (const char* bytes : {"\x80", "\xC0\xAF", "\xED\xA0\x80", "\xE2\x82", "\xF5\x80\x80\x80"}) {
+    std::string bad(bytes);
+    expectRejected(pairBody(pin, R"("apple")", R"({"developerToken":"d","musicUserToken":")" + bad + R"("})"));
+    expectRejected(pairBody(pin, R"("jellyfin")", jellyfinWithUrl("http://nas/" + bad)));
+    expectRejected(pairBody(pin, "\"apple" + bad + "\"", apple));
+    expectRejected(pairBody(
+        pin, R"("subsonic")", R"({"serverUrl":"http://nas","username":"u","password":")" + bad + R"("})"));
+  }
+
+  std::string deepExtra = R"({"developerToken":"d","musicUserToken":"m","extra":)" + std::string(30, '[') + "1" +
+                          std::string(30, ']') + "}";
+  expectRejected(pairBody(pin, R"("apple")", deepExtra));
+
+  CHECK(httpPostJson(port, "/api/pair", pairBody(pin, R"("apple")", apple)).status == 200);
+  CHECK(!server.consumePairedAuth().empty());
+
+  // Wrong-PIN lockout applies equally to provider payloads.
+  std::string lockedPin = rotatePin(server);
+  for (int i = 0; i < 10; i++) {
+    CHECK(httpPostJson(port, "/api/pair", pairBody("000000", R"("jellyfin")", jellyfin)).status == 403);
+  }
+  CHECK(httpPostJson(port, "/api/pair", pairBody(lockedPin, R"("jellyfin")", jellyfin)).status == 429);
+  CHECK(server.consumePairedAuth().empty());
+}
+
+#endif
+
+void testCompileTimeStorageDir() {
+  LocalHttpServer server;
+  CHECK(server.writeStorage("apple_auth", "{}"));
+  struct stat st {};
+  CHECK(stat(VEGA_LOCAL_SERVER_STORAGE_DIR, &st) == 0);
+  CHECK((st.st_mode & 0777) == 0700);
+  CHECK(stat(VEGA_LOCAL_SERVER_STORAGE_DIR "/apple_auth.json", &st) == 0);
+  CHECK((st.st_mode & 0777) == 0600);
+  CHECK(server.deleteStorage("apple_auth"));
+}
+
 void testPrivateStorage(LocalHttpServer& server, const std::string& storageDir) {
   CHECK(!server.writeStorage("../escape", "nope"));
   CHECK(!server.writeStorage("bad key", "nope"));
@@ -330,6 +637,8 @@ void testShutdownWithStalledClients(const std::string& webRoot) {
 } // namespace
 
 int main() {
+  testCompileTimeStorageDir();
+
   char tmpl[] = "/tmp/vegapulse-native-test.XXXXXX";
   char* baseDir = mkdtemp(tmpl);
   CHECK(baseDir != nullptr);
@@ -342,6 +651,8 @@ int main() {
 
   writeTextFile(webRoot + "/index.html", "<!doctype html><html><body>VEGAPULSE_INDEX</body></html>");
   writeTextFile(webRoot + "/spotify-embed.html", "<!doctype html><html><body>EMBED_OK</body></html>");
+  CHECK(symlink("spotify-embed.html", (webRoot + "/embed-alias.html").c_str()) == 0);
+  CHECK(symlink("spotify-embed.html", (webRoot + "/embed-alias").c_str()) == 0);
 
   {
     int port = pickEphemeralPort();
@@ -355,12 +666,19 @@ int main() {
 
     testStaticAndFraming(port);
     testDiagnostics(server, port);
+#if defined(VEGA_LOCAL_SERVER_APPSTORE_EDITION) && VEGA_LOCAL_SERVER_APPSTORE_EDITION
+    testAppstorePairing(server, port);
+#else
     testPairingAndJsonValidation(server, port, pin);
+    testMultiProviderPairing(server, port);
+#endif
+    testServerUrlValidation(server, port);
     testPrivateStorage(server, storageDir);
     server.stopServer();
   }
 
   testShutdownWithStalledClients(webRoot);
+  testIndexSymlinkContainment(base);
 
   // Best-effort cleanup of temp directory.
   std::string rmCmd = "rm -rf '" + base + "'";

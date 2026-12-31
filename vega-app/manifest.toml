@@ -2,9 +2,9 @@ schema-version = 1
 
 [package]
 title = "VegaPulse"
-version = "0.2.0"
+version = "0.3.0"
 # Floor so local builds pass vpt validate; pass an increasing --build-number for every Appstore upload.
-build-number = 2
+build-number = 3
 id = "com.arcsmiths.vegapulse"
 icon = "@image/vegapulse_icon.png"
 
@@ -78,6 +78,7 @@ id = "com.amazon.gipc.uuid.*"
 [[offers.service]]
 id = "com.amazon.gipc.uuid.*"
 
-# Allow local loopback HTTP server for WebView Secure Context (http://127.0.0.1:18888)
+# Cleartext HTTP covers the loopback app server (http://127.0.0.1:18888) and user-configured
+# LAN Jellyfin/Navidrome servers whose addresses are unknown at build time. OAuth stays HTTPS-only.
 [network-traffic-policy.cleartext]
-allowed-domains = ["127.0.0.1"]
+allowed-domains = ["*"]

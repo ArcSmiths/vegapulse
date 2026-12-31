@@ -31,6 +31,9 @@ set(SOURCES
     kepler/AutoLinkInit.cpp
 )
 
+set(VEGA_LOCAL_SERVER_STORAGE_DIR "/data/vegapulse" CACHE STRING "Private on-device storage directory")
+option(VEGA_LOCAL_SERVER_APPSTORE_EDITION "Disable Spotify and Apple pairing at native boundary" OFF)
+
 find_package(turbomoduleAPI CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 
@@ -41,5 +44,10 @@ if (CMAKE_SYSTEM_NAME STREQUAL Android)
         android log)
 endif()
 target_link_libraries(LocalHttpServer PRIVATE ${LIBRARIES} Threads::Threads)
+target_compile_definitions(LocalHttpServer PRIVATE
+    "VEGA_LOCAL_SERVER_STORAGE_DIR=\"${VEGA_LOCAL_SERVER_STORAGE_DIR}\"")
+if(VEGA_LOCAL_SERVER_APPSTORE_EDITION)
+  target_compile_definitions(LocalHttpServer PRIVATE VEGA_LOCAL_SERVER_APPSTORE_EDITION=1)
+endif()
 
 install(TARGETS LocalHttpServer)

@@ -1,0 +1,28 @@
+@media (min-width: 801px) and (max-height: 640px) and (orientation: landscape) {
+  :root {
+    --safe-x: 3vw;
+    --safe-y: 3vh;
+  }
+
+  .rail-nav {
+    min-height: 0;
+    margin: 8px 0;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+
+  .rail-item { min-height: 48px; gap: 3px; }
+  .screen-header, .hero-quick-grid { margin-bottom: 4vh; }
+  .screen-title { font-size: 36px; }
+  .liked-hero { padding: 12px 18px; }
+  .liked-hero-icon { width: 52px; height: 52px; }
+  .station-grid { grid-template-columns: repeat(auto-fit, minmax(204px, 1fr)); gap: 16px; }
+  .station-tile { padding: 16px; }
+  .station-tile svg { margin-bottom: 16px; }
+  .station-name { font-size: 20px; }
+}
+
+@media (min-width: 801px) and (max-height: 490px) and (orientation: landscape) {
+  .rail-brand, .rail-status { display: none; }
+  .rail-nav { margin: 0; }
+}

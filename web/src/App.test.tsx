@@ -571,13 +571,17 @@ async function clickButton(container: HTMLElement, textMatch: (t: string) => boo
       expect(container.querySelector('.live-bar')?.textContent).toBe('LIVE');
       expect(container.querySelector('.np-timeline')).toBeNull();
       expect(container.textContent).not.toContain('Devices');
-      expect(fetch).not.toHaveBeenCalled();
+      const requested = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
+      expect(requested).toEqual(['https://somafm.com/songs/groovesalad.json']);
+      expect(requested.filter(url => /spotify|lrclib/i.test(url))).toEqual([]);
     });
 
     it('stops sampling when a remote key wakes Radio from Ambient Mode', async () => {
       vi.useFakeTimers();
       const analyser = vi.spyOn(RadioProvider.prototype, 'setAnalyserActive');
-      const sample = vi.spyOn(RadioProvider.prototype, 'getAudioLevel').mockReturnValue(0.8);
+      const sample = vi
+        .spyOn(RadioProvider.prototype, 'getAudioSpectrum')
+        .mockImplementation(bands => new Array(bands).fill(0.8));
       saveActiveProvider('radio');
       await act(async () => root.render(<App />));
       await clickButton(container, t => t.includes('Groove Salad'));
@@ -586,7 +590,10 @@ async function clickButton(container: HTMLElement, textMatch: (t: string) => boo
       expect(analyser).toHaveBeenLastCalledWith(true);
       expect(sample).toHaveBeenCalled();
       expect(container.querySelectorAll('.signal-bars i')).toHaveLength(24);
-      expect(container.querySelector<HTMLElement>('.signal-bars i')?.style.transform).not.toBe('scaleY(0.1)');
+      const [, height] = /scaleY\((.+)\)/.exec(
+        container.querySelector<HTMLElement>('.signal-bars i')?.style.transform ?? '',
+      ) ?? [];
+      expect(Number(height)).toBeGreaterThan(0.5);
       await act(async () => window.__onVegaMediaKey?.('back'));
       expect(analyser).toHaveBeenLastCalledWith(false);
       sample.mockClear();
@@ -612,7 +619,7 @@ async function clickButton(container: HTMLElement, textMatch: (t: string) => boo
         return jsonResponse({ Items: [] });
       }));
       await act(async () => root.render(<App />));
-      await clickButton(container, t => t === 'Connect Jellyfin / Navidrome');
+      await clickButton(container, t => t === 'Connect Your Server');
       const server = container.querySelector<HTMLInputElement>('input[name="serverUrl"]')!;
       server.value = jellyfin.serverUrl;
       await clickButton(container, t => t === 'Start Quick Connect');
@@ -665,13 +672,17 @@ async function clickButton(container: HTMLElement, textMatch: (t: string) => boo
       };
       await act(async () => root.render(<App />));
       await act(async () => window.__onVegaAuthUpdated?.(session));
+      const switchTo = (name: string) => act(async () =>
+        container.querySelector<HTMLButtonElement>(`[aria-label="Switch to ${name}"]`)?.click());
       await clickButton(container, text => text === 'Sources');
-      await clickButton(container, text => text === 'Switch');
+      await switchTo('Live Radio');
+      await flushPromises();
       expect(container.textContent).not.toContain('Alice');
       expect(loadAuthSession()).toEqual(session);
       expect(container.textContent).toContain('Groove Salad');
       await clickButton(container, text => text === 'Sources');
-      await clickButton(container, text => text === 'Switch');
+      await switchTo('Spotify');
+      await flushPromises();
       expect(container.textContent).toContain('Alice Private Track');
       expect(container.textContent).not.toContain('Groove Salad');
     });

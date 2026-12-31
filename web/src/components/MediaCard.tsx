@@ -30,7 +30,12 @@ export function MediaCard({
     >
       <div className="media-card-art-wrap" style={{ borderRadius: round ? '50%' : 12 }}>
         {imageUrl ? (
-          <img src={imageUrl} alt="" className={`media-card-art ${round ? 'round' : ''}`} />
+          <img
+            src={imageUrl}
+            alt=""
+            loading="lazy"
+            className={`media-card-art ${round ? 'round' : ''}`}
+          />
         ) : (
           <div className="media-card-placeholder">
             <Disc3 size={42} />

@@ -2,6 +2,8 @@ import { HtmlAudioProvider } from '../audio/htmlAudioEngine';
 import type { CollectionRef, PlaybackState } from '../spotify/types';
 import { normalizeServerUrl } from './storage';
 import {
+  CLIENT_NAME,
+  CLIENT_VERSION,
   PROVIDER_DISPLAY_NAMES,
   type MusicProviderAdapter,
   type ProviderCallbacks,
@@ -33,6 +35,7 @@ interface Item {
   IndexNumber?: number;
   ChildCount?: number;
   Overview?: string;
+  NormalizationGain?: number;
   MediaSources?: {
     SupportsDirectPlay?: boolean;
     Bitrate?: number;
@@ -46,6 +49,8 @@ interface Item {
   }[];
 }
 const encode = encodeURIComponent;
+/** Keeps the `Ids` query below the request line limits of common reverse proxies. */
+const MAX_IDS_PER_REQUEST = 80;
 function root(serverUrl: string) {
   const value = normalizeServerUrl(serverUrl);
   if (!value) throw new Error('Invalid Jellyfin server URL');
@@ -54,9 +59,9 @@ function root(serverUrl: string) {
 function authorization(client: Client) {
   const clean = (v: string) => v.replace(/["\\\x00-\x1f\x7f]/g, '');
   return (
-    'MediaBrowser Client="VegaPulse", Device="VegaPulse", DeviceId="' +
+    `MediaBrowser Client="${CLIENT_NAME}", Device="${CLIENT_NAME}", DeviceId="` +
     clean(client.deviceId) +
-    '", Version="0.3.0"' +
+    `", Version="${CLIENT_VERSION}"` +
     (client.accessToken ? ', Token="' + clean(client.accessToken) + '"' : '')
   );
 }
@@ -237,6 +242,8 @@ export class JellyfinProvider extends HtmlAudioProvider implements MusicProvider
         bitDepth: stream?.BitDepth,
         sampleRateHz: stream?.SampleRate,
         directPlay: source?.SupportsDirectPlay,
+        replayGainDb: Number.isFinite(i.NormalizationGain) ? i.NormalizationGain : undefined,
+        contentType: 'music',
       },
     };
   };
@@ -320,7 +327,7 @@ export class JellyfinProvider extends HtmlAudioProvider implements MusicProvider
   async toggleFavorite(track: ProviderTrack, currentlyLiked: boolean) {
     await send(
       this.config,
-      '/Users/' + encode(this.config.userId) + '/FavoriteItems/' + encode(track.id),
+      '/UserFavoriteItems/' + encode(track.id),
       currentlyLiked ? 'DELETE' : 'POST',
       undefined,
       this.lifetime.signal,
@@ -401,11 +408,21 @@ export class JellyfinProvider extends HtmlAudioProvider implements MusicProvider
     this.playGeneration++;
     this.pendingPlay = Promise.resolve();
   }
+  private async itemsById(ids: string[]) {
+    const unique = [...new Set(ids)];
+    const batches: string[][] = [];
+    for (let i = 0; i < unique.length; i += MAX_IDS_PER_REQUEST)
+      batches.push(unique.slice(i, i + MAX_IDS_PER_REQUEST));
+    const results = await Promise.all(
+      batches.map((batch) => this.items('Audio', { Ids: batch.join(',') })),
+    );
+    return results.flat();
+  }
   private async playRemote(requestedIds: string[], command: Command, generation: number) {
     if (generation !== this.playGeneration) return;
     const startIndex = Math.trunc(command.StartIndex ?? 0) || 0;
     const targetId = requestedIds[startIndex];
-    const items = await this.items('Audio', { Ids: requestedIds.join(',') });
+    const items = await this.itemsById(requestedIds);
     if (generation !== this.playGeneration) return;
 
     const map = new Map(items.map((i) => [i.Id, i]));

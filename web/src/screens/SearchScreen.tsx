@@ -1,20 +1,21 @@
-import type { MusicProviderId } from '../providers/types';
 import { useEffect, useState } from 'react';
 import { Delete, Space, Trash2 } from 'lucide-react';
+import { albumCard, albumRef, labelsFor, playlistCard, playlistRef } from '../components/labels';
 import { MediaCard } from '../components/MediaCard';
+import { TrackRow } from '../components/TrackRow';
+import type { MusicProviderId } from '../providers/types';
 import type { CollectionRef, SpotifySearchResults, SpotifyTrack } from '../spotify/types';
-import { formatDuration } from '../utils/ambientColor';
 
 interface SearchScreenProps {
   activeProvider: MusicProviderId | null;
   providerLabel: string;
-  supportsFavorites: boolean;
   onSearch: (query: string) => Promise<SpotifySearchResults>;
   onPlayTrack: (track: SpotifyTrack, list: SpotifyTrack[]) => void;
   onOpenCollection: (collection: CollectionRef) => void;
 }
 
 const KEYS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.split('');
+const NO_RESULTS: SpotifySearchResults = { tracks: [], albums: [], artists: [], playlists: [] };
 
 export function SearchScreen({
   activeProvider,
@@ -23,62 +24,78 @@ export function SearchScreen({
   onPlayTrack,
   onOpenCollection,
 }: SearchScreenProps) {
+  const labels = labelsFor(activeProvider);
   const radio = activeProvider === 'radio';
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<SpotifySearchResults>({
-    tracks: [],
-    albums: [],
-    artists: [],
-    playlists: [],
-  });
-  const [loading, setLoading] = useState(false);
+  const [results, setResults] = useState(NO_RESULTS);
+  const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
 
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed) {
-      setResults({ tracks: [], albums: [], artists: [], playlists: [] });
-      setLoading(false);
+      setResults(NO_RESULTS);
+      setStatus('idle');
       return;
     }
-
     let cancelled = false;
-    setLoading(true);
+    setStatus('loading');
     const timer = window.setTimeout(() => {
-      onSearch(trimmed)
-        .then((res) => {
-          if (!cancelled) {
-            setResults(res);
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setResults({ tracks: [], albums: [], artists: [], playlists: [] });
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
+      onSearch(trimmed).then(
+        (found) => {
+          if (cancelled) return;
+          setResults(found);
+          setStatus('ready');
+        },
+        () => {
+          if (cancelled) return;
+          setResults(NO_RESULTS);
+          setStatus('error');
+        },
+      );
     }, 320);
-
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
   }, [query, onSearch]);
 
-  const hasResults =
-    results.tracks.length > 0 ||
-    results.albums.length > 0 ||
-    results.playlists.length > 0 ||
-    results.artists.length > 0;
+  const { tracks, albums, playlists } = results;
+  const trackSection = tracks.length > 0 && (
+    <section key="tracks">
+      <h2 className="section-heading">{labels.search}</h2>
+      <div className="track-list">
+        {(radio ? tracks : tracks.slice(0, 8)).map((track, i) => (
+          <TrackRow
+            key={track.uri}
+            track={track}
+            index={i}
+            onPlay={() => onPlayTrack(track, tracks)}
+          />
+        ))}
+      </div>
+    </section>
+  );
+  const albumSection = albums.length > 0 && (
+    <section key="albums">
+      <h2 className="section-heading">
+        {activeProvider === 'podcasts' ? 'Shows' : labels.albums}
+      </h2>
+      <div className="card-grid compact">
+        {albums.slice(0, labels.spoken ? 15 : 6).map((album) => (
+          <MediaCard
+            key={album.id}
+            {...albumCard(album)}
+            onClick={() => onOpenCollection(albumRef(album))}
+          />
+        ))}
+      </div>
+    </section>
+  );
 
   return (
     <div>
       <header className="screen-header">
-        <div>
-          <div className="screen-eyebrow">{providerLabel}</div>
-          <h1 className="screen-title">Search</h1>
-        </div>
+        <h1 className="screen-title">Search</h1>
       </header>
 
       <div className="search-layout">
@@ -88,11 +105,11 @@ export function SearchScreen({
             data-focusable="true"
             data-focus-left="nav-search"
             className="search-input-box"
-            placeholder={radio ? 'Station name or genre...' : 'Songs, albums, playlists...'}
+            aria-label={`Search ${providerLabel}`}
+            placeholder={labels.searchHint}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
-
           <div className="osk-grid">
             {KEYS.map((key, idx) => (
               <button
@@ -108,7 +125,6 @@ export function SearchScreen({
               </button>
             ))}
           </div>
-
           <div className="osk-actions">
             <button
               type="button"
@@ -142,107 +158,33 @@ export function SearchScreen({
         </div>
 
         <div>
-          {!query.trim() ? (
-            <div className="empty-state" style={{ padding: '72px 36px' }}>
-              <div style={{ fontSize: 24, fontWeight: 700, color: 'var(--text-primary)', marginBottom: 8 }}>
-                {radio ? 'Find a radio station' : 'Find tracks, albums, and playlists'}
-              </div>
-              <div style={{ fontSize: 16 }}>
-                Use your Fire TV D-pad on the keypad or type with a connected keyboard.
-              </div>
-            </div>
-          ) : loading ? (
+          {status === 'idle' ? (
             <div className="empty-state">
+              <h2>{labels.searchTitle}</h2>
+              <p>Use your remote on the keypad or type with a connected keyboard.</p>
+            </div>
+          ) : status === 'loading' ? (
+            <div className="empty-state" role="status">
               Searching {providerLabel} for &ldquo;{query}&rdquo;...
             </div>
-          ) : !hasResults ? (
+          ) : status === 'error' ? (
+            <div className="empty-state" role="alert">
+              Search did not work. Check the connection and try again.
+            </div>
+          ) : !tracks.length && !albums.length && !playlists.length ? (
             <div className="empty-state">No matches found for &ldquo;{query}&rdquo;.</div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 32 }}>
-              {results.tracks.length > 0 && (
+            <div className="search-results">
+              {labels.spoken ? [albumSection, trackSection] : [trackSection, albumSection]}
+              {playlists.length > 0 && (
                 <section>
-                  <h2 className="section-heading">{radio ? 'Stations' : 'Tracks'}</h2>
-                  <div className="track-list">
-                    {(radio ? results.tracks : results.tracks.slice(0, 8)).map((track, idx) => (
-                      <button
-                        key={track.id}
-                        type="button"
-                        data-focusable="true"
-                        className="track-row"
-                        onClick={() => onPlayTrack(track, results.tracks)}
-                      >
-                        <div className="track-index">{idx + 1}</div>
-                        {track.album.images[0]?.url ? (
-                          <img src={track.album.images[0].url} alt="" className="track-art" />
-                        ) : (
-                          <div className="track-art media-card-placeholder" />
-                        )}
-                        <div className="track-meta">
-                          <div className="track-title">{track.name}</div>
-                          <div className="track-artist">{track.artists.map((a) => a.name).join(', ')}</div>
-                        </div>
-                        <div className="track-album">{track.album.name}</div>
-                        <div className="track-duration">
-                          {radio ? 'LIVE' : formatDuration(track.duration_ms)}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              {results.albums.length > 0 && (
-                <section>
-                  <h2 className="section-heading">Albums</h2>
-                  <div
-                    className="card-grid"
-                    style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))' }}
-                  >
-                    {results.albums.slice(0, 6).map((album) => (
+                  <h2 className="section-heading">{labels.playlists}</h2>
+                  <div className="card-grid compact">
+                    {playlists.slice(0, 6).map((playlist) => (
                       <MediaCard
-                        key={album.id}
-                        title={album.name}
-                        subtitle={(album.artists ?? []).map((a) => a.name).join(', ')}
-                        imageUrl={album.images[0]?.url}
-                        onClick={() =>
-                          onOpenCollection({
-                            kind: 'album',
-                            id: album.id,
-                            title: album.name,
-                            subtitle: (album.artists ?? []).map((a) => a.name).join(', '),
-                            uri: album.uri,
-                            imageUrl: album.images[0]?.url ?? null,
-                          })
-                        }
-                      />
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              {results.playlists.length > 0 && (
-                <section>
-                  <h2 className="section-heading">Playlists</h2>
-                  <div
-                    className="card-grid"
-                    style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))' }}
-                  >
-                    {results.playlists.slice(0, 6).map((pl) => (
-                      <MediaCard
-                        key={pl.id}
-                        title={pl.name}
-                        subtitle={pl.owner.display_name || `${pl.tracksTotal} tracks`}
-                        imageUrl={pl.images[0]?.url}
-                        onClick={() =>
-                          onOpenCollection({
-                            kind: 'playlist',
-                            id: pl.id,
-                            title: pl.name,
-                            subtitle: pl.description || `${pl.tracksTotal} tracks`,
-                            uri: pl.uri,
-                            imageUrl: pl.images[0]?.url ?? null,
-                          })
-                        }
+                        key={playlist.id}
+                        {...playlistCard(playlist, labels)}
+                        onClick={() => onOpenCollection(playlistRef(playlist, labels))}
                       />
                     ))}
                   </div>

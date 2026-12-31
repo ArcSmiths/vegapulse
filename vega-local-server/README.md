@@ -84,12 +84,19 @@ Send the PIN shown on the TV in the body, the `X-Pairing-Pin` header, or both. T
 | `apple` | `developerToken`, `musicUserToken` | `storefront`, `expiresAt` |
 | `jellyfin` | `serverUrl`, `accessToken`, `userId`, `deviceId` | |
 | `subsonic` | `serverUrl`, `username`, `password` | |
+| `plex` | `serverUrl`, `authToken`, `clientId` | `serverName`, `username`, `machineIdentifier` |
+| `audiobookshelf` | `serverUrl`, `token` | `userId`, `username`, `serverName` |
+| `podcasts` | `feeds`, `progress` | `favorites` |
+| `ui_prefs` | `ambientTheme`, `eqPreset`, `crossfadeSeconds`, `replayGainEnabled`, `oledDimOnSleep`, `playbackRate` | |
 
 - Required strings must contain at least one non-whitespace character. `expiresAt` must be a positive, finite number.
 - The strings listed above cannot contain control characters.
 - `serverUrl` must be `http://` or `https://`, a host, an optional port from 1 to 65535, and an optional path. Queries, fragments, spaces, and embedded credentials are refused. The host is an ASCII name (use Punycode for international names), an IPv4 address, or a bracketed IPv6 address without a zone ID.
 - For `jellyfin`, a `password` field is refused. Exchange the password for an access token before pairing.
-- Other unrecognized `auth` fields are passed through unchanged.
+- The last four schemas reject extra fields, including passwords. Storage keys are `plex_auth`, `audiobookshelf_auth`, `podcasts_prefs` and `ui_prefs`.
+- Use up to 200 feeds with `id`, `url`, `title` and optional `author` and `artwork`. Feed and artwork URLs must be public HTTPS addresses. Progress maps up to 500 episode IDs to `{positionMs, durationMs, updatedAt}`, all finite nonnegative numbers. Favorites are up to 200 nonempty IDs. Text fields are limited to 2048 characters.
+- Themes are classic, kinetic, vinyl or hifi. Presets are flat, tv, bass, vocal or night. Crossfade accepts 0 to 12 seconds, playback rate accepts 0.5 to 3 and the other two settings are booleans.
+- Build with `VEGA_LOCAL_SERVER_APPSTORE_EDITION=ON` to exclude Spotify and Apple from pairing, provider storage and the remote.
 
 `consumePairedAuth()` returns the raw `auth` object for Spotify, and `{"provider": "<id>", "auth": {...}}` for every other provider.
 
@@ -100,15 +107,31 @@ Send the PIN shown on the TV in the body, the `X-Pairing-Pin` header, or both. T
 | 403 | Wrong, expired, or already used PIN |
 | 429 | 10 wrong PINs. Call `rotatePairingPin()` to recover. |
 
-The server accepts connections only from the device itself, so a companion computer needs a tunnel:
+The pairing endpoint accepts connections only from the device itself, so a companion computer needs a tunnel:
 
 ```sh
 vega exec vda forward tcp:18888 tcp:18888
 ```
 
+## Optional LAN remote in 0.2.0
+
+The remote starts off. Call `startCompanionServer(18889)` on the TV to enable it. Port 0 selects an ephemeral test port. The JSON result contains `ok`, `port`, `lanIp`, `url`, `pin` and `expiresAtMs`, or `ok: false` and `error`. Show the URL and PIN only on the TV. Open that address in a phone browser on the same trusted network. HTTP is unencrypted. Anyone able to observe traffic may see the PIN and session token. Never expose this port to the internet.
+
+The IPv4 listener binds all interfaces. Only the built-in remote at `/` and the following routes are available.
+
+| Route | Contract |
+| --- | --- |
+| `POST /api/companion/auth` | Send `{"pin":"123456"}`. A valid PIN returns a 128-bit hex token. Five wrong attempts lock authentication. Restart the remote to rotate the PIN and revoke all sessions. |
+| `GET /api/companion/state` | Requires `Authorization: Bearer <token>`. The page polls every two seconds. |
+| `POST /api/companion/command` | Requires the same header and a flat object such as `{"type":"volume","volume":0.5}`. A full queue returns 429. |
+
+The PIN lasts ten minutes. A fifth session evicts the oldest. After 30 minutes without valid authentication, command or state activity the listener closes. Check `isCompanionRunning()` and call `stopCompanionServer()` on shutdown.
+
+Use `setCompanionState(json)` for public metadata only, up to 32 KiB. Supply flat fields such as `title`, `artist`, `album`, `isPlaying`, `positionMs`, `durationMs`, `volume`, `provider`, `ambientTheme`, `sleepTimer` and `eqPreset`. Unknown fields, nested objects and invalid values leave the last state unchanged. Keep secrets out of metadata. `consumeCompanionCommands()` atomically drains up to 64 commands as a JSON array. Supported types are `toggle_play`, `prev`, `next`, `seek`, `volume`, `switch_provider`, `ambient_theme`, `sleep_timer`, `eq_preset`, `play_radio_url`, `play_podcast_rss` and `setup_server_url`. Server setup accepts a provider and an HTTP(S) server URL only. Enter credentials on the TV.
+
 ## Storage location
 
-Files are written to `/data/vegapulse` by default. Set your own absolute path at build time with the `VEGA_LOCAL_SERVER_STORAGE_DIR` CMake cache variable:
+The standalone default is `/data/vega-local-server`. VegaPulse uses `/data/vegapulse`. Set your own absolute path at build time with the `VEGA_LOCAL_SERVER_STORAGE_DIR` CMake cache variable:
 
 ```sh
 vega build -b Release --cmakeFlags=-DVEGA_LOCAL_SERVER_STORAGE_DIR=/data/myapp
@@ -118,7 +141,7 @@ The parent directory must already exist. The server creates the final directory 
 
 ## Security model
 
-- **Network:** binds to `127.0.0.1` only, with at most 8 concurrent requests, a 64 KiB request limit, and a 5-second deadline per request.
+- **Loopback:** binds to `127.0.0.1` only, with at most 8 concurrent requests, a 64 KiB request limit, and a 5-second deadline per request.
 - **Pairing:** 6-digit PINs from the system CSPRNG, compared in constant time, valid for 10 minutes and one use, and locked after 10 failures.
 - **Parsing:** strict RFC 3629 UTF-8, a nesting limit of 16, and duplicate-key rejection at every object depth. Duplicate `Content-Length` and any `Transfer-Encoding` are refused.
 - **Files:** path traversal and symlink escapes from the web root are refused, including for the `index.html` fallback. `spotify-embed.html` is served only at `/spotify-embed.html`, never through an encoded, doubled-slash, or symlinked alias.

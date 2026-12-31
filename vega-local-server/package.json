@@ -1,6 +1,6 @@
 {
   "name": "@arcsmiths/vega-local-server",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Hardened C++17 loopback HTTP server, companion pairing endpoint, and private storage TurboModule for Amazon Vega OS",
   "license": "MIT",
   "repository": {

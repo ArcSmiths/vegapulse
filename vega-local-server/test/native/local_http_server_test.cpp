@@ -571,15 +571,241 @@ void testMultiProviderPairing(LocalHttpServer& server, int port) {
 
 #endif
 
+void testExtendedStorage(LocalHttpServer& server, int port) {
+  for (
+      auto entry : std::vector<std::pair<std::string, std::string>>{
+          {"plex", R"({"serverUrl":"https://nas","authToken":"t","clientId":"c","username":"alice"})"},
+          {"audiobookshelf", R"({"serverUrl":"http://nas:123","token":"t","userId":"u"})"},
+          {"podcasts",
+           R"({"feeds":[{"id":"feed","url":"https://example.com/feed","title":"Test","author":"Host","artwork":"https://example.com/image"}],"progress":{"ep":{"positionMs":42.5,"durationMs":125,"updatedAt":0}},"favorites":["ep"]})"},
+          {"ui_prefs",
+           R"({"ambientTheme":"hifi","eqPreset":"tv","crossfadeSeconds":3,"replayGainEnabled":true,"oledDimOnSleep":false,"playbackRate":1.5})"}}) {
+    auto provider = entry.first, value = entry.second;
+    auto key = provider + (provider == "podcasts" ? "_prefs" : provider == "ui_prefs" ? "" : "_auth");
+    CHECK(server.writeStorage(key, value));
+    CHECK(server.readStorage(key) == value);
+    auto pin = rotatePin(server);
+    for (auto name : {"password", R"(\u0070assword)"}) {
+      auto invalid = value.substr(0, value.size() - 1) + ",\"" + name + "\":true}";
+      CHECK(!server.writeStorage(key, invalid));
+      CHECK(httpPostJson(port, "/api/pair", pairBody(pin, "\"" + provider + "\"", invalid)).status ==
+            400);
+    }
+    CHECK(server.readStorage(key) == value);
+    expectPaired(server, port, provider, value);
+  }
+  CHECK(!server.writeStorage("plex_auth", R"({"serverUrl":"http://nas","authToken":"t"})"));
+  CHECK(!server.writeStorage("audiobookshelf_auth", R"({"serverUrl":"http://xn--a","token":"t"})"));
+  for (
+      auto bad :
+      {R"({"feeds":["https://example.com/rss"],"progress":{}})",
+       R"({"feeds":[{"url":"https://example.com/rss","title":"T"}],"progress":{}})",
+       R"({"feeds":[{"id":"a","url":"https://example.com/rss"}],"progress":{}})",
+       R"({"feeds":[{"id":"a","url":"https://127.0.0.1","title":"T"}],"progress":{}})",
+       R"({"feeds":[{"id":"a","url":"https://example.com","title":"T","artworkUrl":"https://example.com/a"}],"progress":{}})",
+       R"({"feeds":[{"id":"a","url":"https://example.com","title":"T","artwork":"http://example.com/a"}],"progress":{}})",
+       R"({"feeds":[{"id":"a","url":"https://example.com","title":"T","artwork":"https://nas.local/a"}],"progress":{}})",
+       R"({"feeds":[],"progress":{"id":25}})",
+       R"({"feeds":[],"progress":{"id":{"positionMs":1,"durationMs":2}}})",
+       R"({"feeds":[],"progress":{"id":{"positionMs":-1,"durationMs":2,"updatedAt":0}}})",
+       R"({"feeds":[],"progress":{"id":{"positionMs":0,"durationMs":"2","updatedAt":0}}})",
+       R"({"feeds":[],"progress":{"id":{"positionMs":0,"durationMs":2,"updatedAt":1e999}}})",
+       R"({"feeds":[],"progress":{},"favorites":[" "]})"}) {
+    CHECK(!server.writeStorage("podcasts_prefs", bad));
+  }
+  std::string feeds, progress, favorites;
+  for (int i = 0; i <= 500; ++i) {
+    if (i <= 200) {
+      feeds += std::string(i ? "," : "") + R"({"id":"a","url":"https://example.org","title":"T"})";
+      favorites += i ? ",\"a\"" : "\"a\"";
+    }
+    progress +=
+        (i ? ",\"" : "\"") + std::to_string(i) + R"(":{"positionMs":0,"durationMs":0,"updatedAt":1})";
+    if (i == 199) {
+      CHECK(server.writeStorage("podcasts_prefs", "{\"feeds\":[" + feeds +
+                                                      "],\"progress\":{},\"favorites\":[" + favorites +
+                                                      "]}"));
+    }
+    if (i == 499) {
+      CHECK(server.writeStorage("podcasts_prefs", "{\"feeds\":[],\"progress\":{" + progress + "}}"));
+    }
+  }
+  CHECK(!server.writeStorage("podcasts_prefs", "{\"feeds\":[" + feeds + "],\"progress\":{}}"));
+  CHECK(!server.writeStorage("podcasts_prefs", "{\"feeds\":[],\"progress\":{" + progress + "}}"));
+  CHECK(!server.writeStorage("podcasts_prefs",
+                             "{\"feeds\":[],\"progress\":{},\"favorites\":[" + favorites + "]}"));
+  for (size_t length : {2048, 2049}) {
+    auto prefs = R"({"feeds":[],"progress":{},"favorites":[")" + std::string(length, 'a') + R"("]})";
+    CHECK(server.writeStorage("podcasts_prefs", prefs) == (length == 2048));
+  }
+  CHECK(!server.writeStorage(
+      "ui_prefs",
+      R"({"ambientTheme":"classic","eqPreset":"tv","crossfadeSeconds":-1,"replayGainEnabled":true,"oledDimOnSleep":false,"playbackRate":1.5})"));
+#if VEGA_LOCAL_SERVER_APPSTORE_EDITION
+  for (auto key : {"apple_auth", "spotify_auth", "auth"}) {
+    CHECK(!server.writeStorage(key, validAuthJson()));
+    CHECK(server.readStorage(key).empty());
+  }
+  CHECK(!server.writeStorage("active_provider", "spotify"));
+  CHECK(!server.writeStorage("active_provider", "apple"));
+#endif
+}
+
+void testCompanion(LocalHttpServer& server, int loopback, const std::string& bridge) {
+  CHECK(!server.isCompanionRunning());
+  CHECK(!containsJsonBoolTrue(server.startCompanionServer(18888), "ok"));
+  CHECK(!containsJsonBoolTrue(server.startCompanionServer(65536), "ok"));
+  std::string pin, token;
+  int port = 0;
+  auto start = [&] {
+    auto result = server.startCompanionServer(0);
+    CHECK(containsJsonBoolTrue(result, "ok"));
+    CHECK(result.find("bridgeToken") == std::string::npos);
+    port = std::stoi(result.substr(result.find("\"port\":") + 7));
+    CHECK(port > 0 && port != loopback);
+    pin = extractJsonString(result, "pin");
+    CHECK(std::regex_match(pin, std::regex("[0-9]{6}")));
+    CHECK(extractJsonString(result, "url") ==
+          "http://" + extractJsonString(result, "lanIp") + ":" + std::to_string(port) + "/");
+  };
+  start();
+  auto page = httpGet(port, "/");
+  CHECK(page.status == 200);
+  CHECK(page.raw.find("Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; "
+                      "style-src 'unsafe-inline'; connect-src 'self'; img-src https: data:;") !=
+        std::string::npos);
+  CHECK(page.body.find("innerHTML") == std::string::npos);
+  CHECK(page.body.find("textContent") != std::string::npos);
+  CHECK(!std::regex_search(page.body, std::regex("<input[^>]*password", std::regex::icase)));
+  CHECK(page.body.find(bridge) == std::string::npos);
+  for (auto path :
+       {"/api/pair", "/api/diag", "/api/storage", "/index.html", "/api/health", "/spotify-embed.html"})
+    CHECK(httpGet(port, path).status == 404);
+  auto auth = [&](const std::string& value) {
+    return httpPostJson(port, "/api/companion/auth", "{\"pin\":\"" + value + "\"}");
+  };
+  auto request = [&](const std::string& command = "") {
+    return sendRawHttp(port,
+                       (command.empty() ? "GET /api/companion/state" : "POST /api/companion/command") +
+                           std::string(" HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ") +
+                           token + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(command.size()) + "\r\n\r\n" + command);
+  };
+  token = bridge;
+  CHECK(request().status == 401);
+  CHECK(request("{}").status == 401);
+  CHECK(httpGet(port, "/api/companion/state").status == 401);
+  CHECK(httpPostJson(port, "/api/companion/auth", R"({"pin":"123456","\u0070in":"123456"})").status ==
+        400);
+  CHECK(auth("\xc0\xaf").status == 400);
+  for (int i = 0; i < 5; i++)
+    CHECK(auth(pin == "000000" ? "111111" : "000000").status == 403);
+  CHECK(auth(pin).status == 429);
+  start();
+  std::set<std::string> tokens;
+  std::string first, last;
+  for (int i = 0; i < 5; i++) {
+    auto login = auth(pin);
+    CHECK(login.status == 200);
+    token = extractJsonString(login.body, "token");
+    CHECK(std::regex_match(token, std::regex("[0-9a-f]{32}")));
+    CHECK(tokens.insert(token).second);
+    if (!i) first = token;
+    last = token;
+  }
+  server.expireCompanionForTest(false);
+  CHECK(auth(pin).status == 403);
+  for (auto& t : tokens) {
+    token = t;
+    CHECK(request().status == (t == first ? 401 : 200));
+  }
+  token = last;
+  std::string safe = R"({"title":"</script>","volume":0.6})";
+  server.setCompanionState(safe);
+  server.setCompanionState(R"({"title":")" + bridge + R"("})");
+  server.setCompanionState(R"({"bridge\u0054oken":"x"})");
+  server.setCompanionState(R"({"title":{"token":"x"}})");
+  server.setCompanionState("{\"title\":\"" + std::string(32768, 'x') + "\"}");
+  CHECK(request().body == safe);
+  for (auto body : {R"({"type":"next","payload":null})", R"({"type":"prev","type":"next"})",
+                    R"({"type":"seek","positionMs":1.5})", R"({"type":"seek","positionMs":-1})",
+                    R"({"type":"volume","volume":1e500})", R"({"type":"volume","volume":1.1})",
+                    R"({"type":"play_radio_url","url":"file:///bad"})",
+                    R"({"type":"play_podcast_rss","url":"http://[::1]/"})",
+                    R"({"type":"setup_server_url","provider":"plex","serverUrl":"https://a:b@tv"})",
+                    R"({"type":"unknown"})", R"({"type":"switch_provider","provider":"ui_prefs"})"})
+    CHECK(request(body).status == 400);
+  for (auto key : {"password", R"(\u0070assword)", "token", "authToken", "accessToken"})
+    CHECK(request(std::string(
+                      R"({"type":"setup_server_url","provider":"plex","serverUrl":"http://nas",")") +
+                  key + "\":\"x\"}")
+              .status == 400);
+  CHECK(server.consumeCompanionCommands() == "[]");
+  for (auto provider : {"spotify", "apple"}) {
+    auto body = std::string(R"({"type":"switch_provider","provider":")") + provider + "\"}";
+#if VEGA_LOCAL_SERVER_APPSTORE_EDITION
+    CHECK(page.body.find(provider) == std::string::npos);
+    CHECK(request(body).status == 400);
+#else
+    CHECK(page.body.find(provider) != std::string::npos);
+    CHECK(request(body).status == 200);
+#endif
+  }
+  server.consumeCompanionCommands();
+  std::string queue = "[";
+  for (auto body :
+       {R"({"type":"toggle_play"})", R"({"type":"next"})", R"({"type":"prev"})",
+        R"({"type":"seek","positionMs":500})", R"({"type":"volume","volume":0.5})",
+        R"({"type":"switch_provider","provider":"podcasts"})",
+        R"({"type":"ambient_theme","theme":"vinyl"})",
+        R"({"type":"sleep_timer","mode":"end_of_track"})", R"({"type":"eq_preset","preset":"tv"})",
+        R"({"type":"play_radio_url","url":"http://radio.local/live?q=1","name":"Station"})",
+        R"({"type":"play_podcast_rss","url":"https://example.com/rss"})",
+        R"({"type":"setup_server_url","provider":"audiobookshelf","serverUrl":"http://nas"})"}) {
+    CHECK(request(body).status == 200);
+    if (queue.size() > 1) queue += ",";
+    queue += body;
+  }
+  CHECK(server.consumeCompanionCommands() == queue + "]");
+  CHECK(server.consumeCompanionCommands() == "[]");
+  for (int i = 0; i < 64; i++)
+    CHECK(request(R"({"type":"next"})").status == 200);
+  CHECK(request(R"({"type":"next"})").status == 429);
+  server.expireCompanionForTest(true);
+  for (int i = 0; i < 100 && server.isCompanionRunning(); i++)
+    usleep(10000);
+  CHECK(!server.isCompanionRunning());
+  server.stopCompanionServer();
+  CHECK(connectLoopback(port) < 0);
+  start();
+  CHECK(request().status == 401);
+  CHECK(server.consumeCompanionCommands() == "[]");
+  int stalled = connectLoopback(port);
+  CHECK(stalled >= 0);
+  std::thread restart([&] {
+    for (int i = 0; i < 12; i++)
+      server.startCompanionServer(0);
+  });
+  std::thread stop([&] {
+    for (int i = 0; i < 12; i++)
+      server.stopCompanionServer();
+  });
+  restart.join();
+  stop.join();
+  server.stopCompanionServer();
+  close(stalled);
+  CHECK(httpGet(loopback, "/api/health").status == 200);
+}
+
 void testCompileTimeStorageDir() {
   LocalHttpServer server;
-  CHECK(server.writeStorage("apple_auth", "{}"));
+  CHECK(server.writeStorage("example", "{}"));
   struct stat st {};
   CHECK(stat(VEGA_LOCAL_SERVER_STORAGE_DIR, &st) == 0);
   CHECK((st.st_mode & 0777) == 0700);
-  CHECK(stat(VEGA_LOCAL_SERVER_STORAGE_DIR "/apple_auth.json", &st) == 0);
+  CHECK(stat(VEGA_LOCAL_SERVER_STORAGE_DIR "/example.json", &st) == 0);
   CHECK((st.st_mode & 0777) == 0600);
-  CHECK(server.deleteStorage("apple_auth"));
+  CHECK(server.deleteStorage("example"));
 }
 
 void testPrivateStorage(LocalHttpServer& server, const std::string& storageDir) {
@@ -588,22 +814,22 @@ void testPrivateStorage(LocalHttpServer& server, const std::string& storageDir) 
   CHECK(server.readStorage("../escape").empty());
   CHECK(!server.deleteStorage("../escape"));
 
-  CHECK(server.writeStorage("auth", validAuthJson()));
-  CHECK(server.readStorage("auth") == validAuthJson());
+  CHECK(server.writeStorage("example", validAuthJson()));
+  CHECK(server.readStorage("example") == validAuthJson());
 
   struct stat dirSt {};
   CHECK(stat(storageDir.c_str(), &dirSt) == 0);
   CHECK((dirSt.st_mode & 0777) == 0700);
 
   struct stat fileSt {};
-  std::string authFile = storageDir + "/auth.json";
+  std::string authFile = storageDir + "/example.json";
   CHECK(stat(authFile.c_str(), &fileSt) == 0);
   CHECK((fileSt.st_mode & 0777) == 0600);
 
-  CHECK(server.deleteStorage("auth"));
-  CHECK(server.readStorage("auth").empty());
+  CHECK(server.deleteStorage("example"));
+  CHECK(server.readStorage("example").empty());
   // Deleting an already-removed key must remain idempotent and sync directory.
-  CHECK(server.deleteStorage("auth"));
+  CHECK(server.deleteStorage("example"));
 }
 
 void testShutdownWithStalledClients(const std::string& webRoot) {
@@ -674,6 +900,8 @@ int main() {
 #endif
     testServerUrlValidation(server, port);
     testPrivateStorage(server, storageDir);
+    testExtendedStorage(server, port);
+    testCompanion(server, port, token);
     server.stopServer();
   }
 

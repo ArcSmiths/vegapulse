@@ -1,5 +1,6 @@
 import { HtmlAudioProvider } from '../audio/htmlAudioEngine';
-import type { CollectionRef } from '../spotify/types';
+import { fetchTrackLyrics } from '../spotify/lyrics';
+import type { CollectionRef, PlaybackState } from '../spotify/types';
 import {
   isValidPublicHttpsUrl,
   isValidStreamUrl,
@@ -11,10 +12,13 @@ import {
   type MusicProviderAdapter,
   type ProviderCallbacks,
   type ProviderTrack,
+  type ProviderTrackLyrics,
   type RadioStation,
   type RadioPrefs,
 } from './types';
 
+const SOMA_PREFIX = 'soma-';
+const SONG_POLL_MS = 25_000;
 export const CURATED_STATIONS: RadioStation[] = [
   ['groovesalad', 'Groove Salad', 'Chillout'],
   ['dronezone', 'Drone Zone', 'Ambient'],
@@ -27,7 +31,7 @@ export const CURATED_STATIONS: RadioStation[] = [
   ['beatblender', 'Beat Blender', 'House'],
   ['folkfwd', 'Folk Forward', 'Folk'],
 ].map(([slug, name, genre]) => ({
-  id: 'soma-' + slug,
+  id: SOMA_PREFIX + slug,
   name,
   genre,
   streamUrl: 'https://ice2.somafm.com/' + slug + '-128-mp3',
@@ -45,7 +49,13 @@ function track(s: RadioStation): ProviderTrack {
     name: s.name,
     duration_ms: 0,
     streamUrl: s.streamUrl,
-    audioQuality: { isLive: true, directPlay: true, codec: s.codec, bitrateKbps: s.bitrateKbps },
+    audioQuality: {
+      isLive: true,
+      directPlay: true,
+      codec: s.codec,
+      bitrateKbps: s.bitrateKbps,
+      contentType: 'radio',
+    },
     artists: [{ name: s.genre, id: s.genre, uri: 'radio:genre:' + encodeURIComponent(s.genre) }],
     album: {
       name: s.country || 'Internet Radio',
@@ -53,6 +63,33 @@ function track(s: RadioStation): ProviderTrack {
       uri,
       images: s.favicon ? [{ url: s.favicon }] : [],
     },
+  };
+}
+interface SomaSong {
+  title?: unknown;
+  artist?: unknown;
+  album?: unknown;
+  albumArt?: unknown;
+}
+const text = (value: unknown) => (typeof value === 'string' ? value.trim().slice(0, 500) : '');
+/** The station's track dressed with the song on air, or null when the feed names no song. */
+function songTrack(s: RadioStation, song?: SomaSong): ProviderTrack | null {
+  const title = text(song?.title);
+  if (!title) return null;
+  const base = track(s);
+  const artist = text(song?.artist);
+  const art = text(song?.albumArt);
+  return {
+    ...base,
+    name: title,
+    artists: [{ ...base.artists[0], name: artist || s.name }],
+    album: {
+      ...base.album,
+      name: text(song?.album) || s.name + ' · Live Radio',
+      images: isValidPublicHttpsUrl(art) ? [{ url: art }] : base.album.images,
+    },
+    description: s.name + ' · Live Radio',
+    liveTrackKey: artist + '|' + title,
   };
 }
 interface BrowserStation {
@@ -95,6 +132,8 @@ export class RadioProvider extends HtmlAudioProvider implements MusicProviderAda
   readonly displayName = PROVIDER_DISPLAY_NAMES.radio;
   readonly supportsSeek = false;
   private readonly stations = new Map<string, RadioStation>();
+  private onAir: ProviderTrack | null = null;
+  private poll?: { station: RadioStation; request?: AbortController; timer: ReturnType<typeof setInterval> };
   constructor(
     callbacks: ProviderCallbacks,
     private prefs: RadioPrefs = loadProviderConfig('radio') ?? {
@@ -105,6 +144,72 @@ export class RadioProvider extends HtmlAudioProvider implements MusicProviderAda
     super(callbacks);
     for (const station of [...CURATED_STATIONS, ...prefs.customStations])
       this.stations.set(station.id, station);
+  }
+  protected onState(state: PlaybackState | null) {
+    const id = state?.track?.id;
+    if (this.onAir && this.onAir.id !== id) this.onAir = null;
+    const station = state?.isPlaying ? CURATED_STATIONS.find((s) => s.id === id) : undefined;
+    if (station === this.poll?.station) return;
+    this.stopPolling();
+    if (!station) return;
+    this.poll = { station, timer: setInterval(() => void this.pollSong(), SONG_POLL_MS) };
+    void this.pollSong();
+  }
+  protected present(state: PlaybackState): PlaybackState {
+    return this.onAir && this.onAir.id === state.track?.id
+      ? { ...state, track: this.onAir }
+      : state;
+  }
+  private stopPolling() {
+    clearInterval(this.poll?.timer);
+    this.poll?.request?.abort();
+    this.poll = undefined;
+  }
+  private async pollSong() {
+    const poll = this.poll;
+    if (!poll) return;
+    poll.request?.abort();
+    const request = (poll.request = new AbortController());
+    const slug = poll.station.id.slice(SOMA_PREFIX.length);
+    let song: ProviderTrack | null = null;
+    try {
+      const response = await fetch('https://somafm.com/songs/' + slug + '.json', {
+        credentials: 'omit',
+        signal: request.signal,
+      });
+      const data: { songs?: SomaSong[] } | null = response.ok ? await response.json() : null;
+      song = songTrack(poll.station, data?.songs?.[0]);
+    } catch {
+      song = null;
+    }
+    if (this.poll !== poll || poll.request !== request || request.signal.aborted) return;
+    if (JSON.stringify(song) === JSON.stringify(this.onAir)) return;
+    this.onAir = song;
+    this.engine.refresh();
+  }
+  /** A live stream has no song position, so lyrics are returned unsynced. */
+  async getTrackLyrics(
+    t: ProviderTrack,
+    signal?: AbortSignal,
+  ): Promise<ProviderTrackLyrics | null> {
+    const station = this.stations.get(t.id);
+    if (!t.liveTrackKey || !station || t.liveTrackKey.startsWith('|')) return null;
+    const hasAlbum = t.album.name !== station.name + ' · Live Radio';
+    const lyrics = await fetchTrackLyrics(
+      {
+        ...t,
+        uri: t.uri + '#' + t.liveTrackKey,
+        album: { ...t.album, name: hasAlbum ? t.album.name : '' },
+      },
+      { signal },
+    );
+    if (!lyrics) return null;
+    const plain = lyrics.plain ?? lyrics.synced.map((line) => line.text).join('\n');
+    return { ...lyrics, synced: [], plain: plain || null };
+  }
+  destroy() {
+    this.stopPolling();
+    super.destroy();
   }
   private async directory(path: string, signal?: AbortSignal) {
     const abort = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;

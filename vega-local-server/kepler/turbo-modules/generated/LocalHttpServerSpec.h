@@ -33,6 +33,11 @@ public:
   void aggregateMethods(com::amazon::kepler::turbomodule::MethodAggregator<KeplerTurboModule>& methodAggregator) const noexcept override;
 
   virtual std::string startServer(double port, std::string rootDir) = 0;
+  virtual std::string startCompanionServer(double port) = 0;
+  virtual void stopCompanionServer() = 0;
+  virtual bool isCompanionRunning() = 0;
+  virtual void setCompanionState(std::string json) = 0;
+  virtual std::string consumeCompanionCommands() = 0;
   virtual std::string rotatePairingPin() = 0;
   virtual void stopServer() = 0;
   virtual std::string consumePairedAuth() = 0;

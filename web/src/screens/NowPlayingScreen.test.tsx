@@ -178,8 +178,11 @@ describe('NowPlayingScreen lyrics and ambient mode', () => {
     expect(container.textContent).toContain('FLAC 24-bit / 96 kHz Direct Play');
     expect(container.textContent).not.toContain('Save');
     expect(container.querySelector('.np-timeline')).not.toBeNull();
-    act(() => root.render(<NowPlayingScreen {...props} playback={lossless} ambientMode audioLevel={0.5} />));
+    const audio = { getAudioLevel: () => 0.5, getAudioSpectrum: () => [] };
+    act(() => root.render(<NowPlayingScreen {...props} playback={lossless} ambientMode audio={audio} />));
     expect(container.textContent).toContain('FLAC 24-bit / 96 kHz Direct Play');
     expect(container.querySelectorAll('.signal-bars i')).toHaveLength(24);
+    act(() => root.render(<NowPlayingScreen {...props} playback={lossless} ambientMode audio={null} />));
+    expect(container.querySelector('.signal-bars')).toBeNull();
   });
 });

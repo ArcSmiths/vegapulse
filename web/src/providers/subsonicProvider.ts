@@ -29,6 +29,7 @@ interface Item {
   bitRate?: number;
   bitDepth?: number;
   samplingRate?: number;
+  replayGain?: { trackGain?: number };
 }
 interface SubsonicResponse {
   status: string;
@@ -162,6 +163,8 @@ export class SubsonicProvider extends HtmlAudioProvider implements MusicProvider
       bitDepth: item.bitDepth,
       sampleRateHz: item.samplingRate,
       directPlay: true,
+      replayGainDb: item.replayGain?.trackGain,
+      contentType: 'music',
     },
   });
   async loadHomeData() {

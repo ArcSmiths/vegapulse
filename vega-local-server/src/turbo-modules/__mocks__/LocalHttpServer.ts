@@ -1,7 +1,18 @@
 const store = new Map<string, string>();
 let currentPin = '123456';
 
+let active = false;
 const LocalHttpServer = {
+  startCompanionServer: (port: number) => {
+    active = true;
+    return JSON.stringify({ok: true, port, pin: currentPin});
+  },
+  stopCompanionServer: () => {
+    active = false;
+  },
+  isCompanionRunning: () => active,
+  setCompanionState: (_json: string) => {},
+  consumeCompanionCommands: () => '[]',
   startServer: (port: number, _rootDir: string) =>
     JSON.stringify({
       ok: true,

@@ -16,7 +16,30 @@ const appstore = process.argv.includes('--appstore');
 const outputPrefix = appstore ? 'vegapulse-appstore' : 'vegapulse';
 const envScript = path.join(os.homedir(), 'vega', 'env');
 const nodeBinDir = path.dirname(process.execPath);
-const architectures = ['aarch64', 'armv7'];
+const architectures = ['armv7', 'aarch64'];
+const manifestPath = path.join(vegaAppDir, 'manifest.toml');
+const numberIndex = process.argv.indexOf('--build-number');
+const numberArg = numberIndex < 0 ? '4' : process.argv[numberIndex + 1];
+const buildNumber = Number(numberArg);
+if (!/^\d+$/.test(numberArg) || !Number.isSafeInteger(buildNumber + 1) ||
+    process.argv.lastIndexOf('--build-number') !== numberIndex) {
+  throw new Error('Expected --build-number followed by a nonnegative safe integer with room for the next ABI.');
+}
+
+function manifestFor(original, arch) {
+  const pattern = /^build-number[ \t]*=[ \t]*\d+[ \t]*$/gm;
+  if (original.match(pattern)?.length !== 1) throw new Error('Expected one manifest build number');
+  const number = buildNumber + (arch === 'aarch64' ? 1 : 0);
+  const numbered = original.replace(pattern, 'build-number = ' + number);
+  if (!appstore) return numbered;
+  const stripped = numbered
+    .replace(/^# Enable encrypted media playback[^\n]*\n/gm, '')
+    .replace(/^\[\[(?:wants\.service|needs\.privilege)\]\]\s*id\s*=\s*"com\.amazon\.(?:drm\.(?:key|crypto)|privilege\.security\.file-sharing)"[ \t]*\r?\n/gm, '');
+  if (/com\.amazon\.(?:drm\.|privilege\.security\.file-sharing)|Widevine DRM/.test(stripped)) {
+    throw new Error('Unexpected Appstore manifest permissions');
+  }
+  return stripped;
+}
 const lockPath = path.join(repoRoot, '.vpkg-build.lock');
 const editionEnv = { VITE_APPSTORE_EDITION: String(appstore) };
 const editionCmakeFlag = `-DVEGA_LOCAL_SERVER_APPSTORE_EDITION=${appstore ? 'ON' : 'OFF'}`;
@@ -91,7 +114,7 @@ function acquireLock() {
     const pid = Number.parseInt(fs.readFileSync(lockPath, 'utf8'), 10);
     throw new Error(
       pid > 0 && !isRunning(pid)
-        ? `A previous build (PID ${pid}) ended without releasing its lock. Delete ${lockPath} and retry.`
+        ? `A previous build (PID ${pid}) ended without releasing its lock. If SIGKILL interrupted an Appstore build, vega-app/manifest.toml may still have DRM entries stripped. Check git status and git diff vega-app/manifest.toml before retrying. Delete ${lockPath} and retry.`
         : `Another build (PID ${pid || 'unknown'}) holds ${lockPath}. Wait for it to finish and retry.`,
     );
   }
@@ -162,7 +185,16 @@ async function build() {
   console.log(`\n[3/4] Building Vega app (${modeCap})...`);
   clearStagedAssets();
   // Metro's transform cache ignores Babel config and environment, so it would reuse the other edition's code.
-  await run(vegaAppDir, ['npm', 'run', `build:${mode}`, '--', '--reset-cache'], editionEnv);
+  const original = fs.readFileSync(manifestPath, 'utf8');
+  try {
+    for (const arch of architectures) {
+      shutdown.signal.throwIfAborted();
+      fs.writeFileSync(manifestPath, manifestFor(original, arch));
+      await run(vegaAppDir, ['npm', 'run', `build:${mode}`, '--', '--reset-cache', '--target', arch], editionEnv);
+    }
+  } finally {
+    fs.writeFileSync(manifestPath, original);
+  }
 
   console.log('\n[4/4] Collecting .vpkg outputs...');
   collectOutputs();

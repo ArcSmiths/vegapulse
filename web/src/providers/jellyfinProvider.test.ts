@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { mockMedia } from '../audio/testMedia';
 import {
   JellyfinProvider,
   authenticateByName,
@@ -6,22 +7,6 @@ import {
   initiateQuickConnect,
   pollQuickConnect,
 } from './jellyfinProvider';
-let audio: HTMLMediaElement;
-function mockMedia() {
-  vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(async function (
-    this: HTMLMediaElement,
-  ) {
-    audio = this;
-    Object.defineProperty(this, 'paused', { value: false, configurable: true });
-    this.dispatchEvent(new Event('playing'));
-  });
-  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(function (
-    this: HTMLMediaElement,
-  ) {
-    Object.defineProperty(this, 'paused', { value: true, configurable: true });
-  });
-  vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined);
-}
 const config = {
   serverUrl: 'https://library.net/base',
   userId: 'u',
@@ -35,6 +20,7 @@ const song = {
   Id: 'a',
   AlbumId: 'album',
   Album: 'Music',
+  NormalizationGain: -7.25,
   Artists: ['Singer'],
   RunTimeTicks: 300000000,
   MediaSources: [
@@ -157,6 +143,8 @@ it('maps home data, collections, search, quality, streaming and favorite mutatio
       bitDepth: 24,
       sampleRateHz: 96000,
       directPlay: true,
+      replayGainDb: -7.25,
+      contentType: 'music',
     },
   });
   const url = new URL(t.streamUrl!);
@@ -180,8 +168,8 @@ it('maps home data, collections, search, quality, streaming and favorite mutatio
   await provider.toggleFavorite(t, false);
   await provider.toggleFavorite(t, true);
   expect(http.mock.calls.slice(-2).map(([url, o]) => [new URL(url).pathname, o.method])).toEqual([
-    ['/base/Users/u/FavoriteItems/a', 'POST'],
-    ['/base/Users/u/FavoriteItems/a', 'DELETE'],
+    ['/base/UserFavoriteItems/a', 'POST'],
+    ['/base/UserFavoriteItems/a', 'DELETE'],
   ]);
 });
 it('converts and sorts native lyrics in ticks', async () => {
@@ -195,7 +183,7 @@ it('converts and sorts native lyrics in ticks', async () => {
   });
 });
 it('registers capabilities, processes ordered remote playback, controls and reports session ticks', async () => {
-  mockMedia();
+  const media = mockMedia();
   const socket = sockets[0];
   const url = new URL(socket.url);
   expect(url.protocol).toBe('wss:');
@@ -214,23 +202,23 @@ it('registers capabilities, processes ordered remote playback, controls and repo
   expect(JSON.parse(socket.send.mock.calls[0][0]).MessageType).toBe('KeepAlive');
   socket.message('Play', { ItemIds: ['b', 'a'] });
   await vi.advanceTimersByTimeAsync(0);
-  expect(audio.src).toContain('/Audio/b/');
+  expect(media.current.src).toContain('/Audio/b/');
   socket.message('Playstate', { Command: 'Seek', SeekPositionTicks: 12340000 });
-  expect(audio.currentTime).toBe(1.234);
+  expect(media.current.currentTime).toBe(1.234);
   socket.message('Playstate', { Command: 'Pause' });
-  expect(audio.paused).toBe(true);
+  expect(media.current.paused).toBe(true);
   socket.message('Playstate', { Command: 'Unpause' });
-  expect(audio.paused).toBe(false);
+  expect(media.current.paused).toBe(false);
   socket.message('GeneralCommand', { Name: 'SetVolume', Arguments: { Volume: '42' } });
-  expect(audio.volume).toBe(0.42);
+  expect(media.current.volume).toBe(0.42);
   socket.message('GeneralCommand', { Name: 'ToggleMute' });
-  expect(audio.muted).toBe(true);
+  expect(media.current.muted).toBe(true);
   socket.message('Playstate', { Command: 'NextTrack' });
-  expect(audio.src).toContain('/Audio/a/');
+  expect(media.current.src).toContain('/Audio/a/');
   socket.message('Playstate', { Command: 'PreviousTrack' });
-  expect(audio.src).toContain('/Audio/b/');
+  expect(media.current.src).toContain('/Audio/b/');
   socket.message('Playstate', { Command: 'Stop' });
-  expect(audio.hasAttribute('src')).toBe(false);
+  expect(media.current.hasAttribute('src')).toBe(false);
   expect(onPlayback).toHaveBeenLastCalledWith(null);
   const reports = http.mock.calls
     .filter(([u]) => u.includes('/Sessions/Playing'))
@@ -270,43 +258,43 @@ it.each([
   { ids: ['t1', 't2'], start: 10, expected: 't2' },
   { ids: ['t1', 't2'], start: -1, expected: 't1' },
 ])('starts PlayNow at $expected for $ids with StartIndex $start', async ({ ids, start, expected }) => {
-  mockMedia();
+  const media = mockMedia();
   sockets[0].message('Play', {
     ItemIds: ids, PlayCommand: 'PlayNow', StartIndex: start, StartPositionTicks: 12500000,
   });
   await vi.advanceTimersByTimeAsync(0);
-  expect(audio.src).toContain('/Audio/' + expected + '/');
-  expect(audio.currentTime).toBe(1.25);
+  expect(media.current.src).toContain('/Audio/' + expected + '/');
+  expect(media.current.currentTime).toBe(1.25);
 });
 it.each([
   { command: 'PlayLast', remaining: ['c', 'd', 'e'] },
   { command: 'PlayNext', remaining: ['d', 'e', 'c'] },
 ])('handles $command without replacing the active track', async ({ command, remaining }) => {
-  mockMedia();
+  const media = mockMedia();
   const socket = sockets[0];
   socket.message('Play', { ItemIds: ['a', 'b', 'c'], StartIndex: 1 });
   await vi.advanceTimersByTimeAsync(0);
-  const original = audio;
-  audio.currentTime = 4;
+  const original = media.current;
+  media.current.currentTime = 4;
   onPlayback.mockClear();
   socket.message('Play', { ItemIds: ['d', 'e'], PlayCommand: command });
   await vi.advanceTimersByTimeAsync(0);
-  expect(audio).toBe(original);
+  expect(media.current).toBe(original);
   expect(onPlayback).toHaveBeenLastCalledWith(expect.objectContaining({
     track: expect.objectContaining({ id: 'b' }), isPlaying: true, progressMs: 4000,
   }));
   expect(onQueue).toHaveBeenLastCalledWith(remaining.map((id) => expect.objectContaining({ id })));
   await provider.next();
-  expect(audio.src).toContain('/Audio/' + remaining[0] + '/');
+  expect(media.current.src).toContain('/Audio/' + remaining[0] + '/');
 });
 it('applies back-to-back additions in order after a pending PlayNow', async () => {
-  mockMedia();
+  const media = mockMedia();
   const socket = sockets[0];
   socket.message('Play', { ItemIds: ['a', 'b', 'a', 'c'], StartIndex: 2 });
   socket.message('Play', { ItemIds: ['d'], PlayCommand: 'PlayLast' });
   socket.message('Play', { ItemIds: ['e'], PlayCommand: 'PlayNext' });
   await vi.advanceTimersByTimeAsync(0);
-  expect(audio.src).toContain('/Audio/a/');
+  expect(media.current.src).toContain('/Audio/a/');
   expect(onQueue).toHaveBeenLastCalledWith(
     ['e', 'c', 'd'].map((id) => expect.objectContaining({ id })),
   );
@@ -347,10 +335,10 @@ it('ignores pending Play responses and heartbeat callbacks after destruction', a
   expect(vi.getTimerCount()).toBe(0);
 });
 it('sends one final stopped report independently of cancelled requests on provider switch', async () => {
-  mockMedia();
+  const media = mockMedia();
   const [track] = (await provider.search('Title')).tracks;
   await provider.playTrack(track);
-  audio.currentTime = 3.5;
+  media.current.currentTime = 3.5;
   onPlayback.mockClear();
   provider.destroy();
   provider.destroy();
@@ -363,4 +351,49 @@ it('sends one final stopped report independently of cancelled requests on provid
     PositionTicks: 35000000,
   });
   expect(onPlayback).not.toHaveBeenCalled();
+});
+
+const idRequests = () =>
+  http.mock.calls
+    .map(([url]) => new URL(url).searchParams.get('Ids')?.split(','))
+    .filter((ids) => !!ids);
+it('loads a large remote queue in batches of 80 and keeps its order, repeats and start', async () => {
+  const media = mockMedia();
+  const ids = Array.from({ length: 200 }, (_, i) => 'id' + i);
+  const requested = [...ids, 'id3', 'missing', 'id199'];
+  sockets[0].message('Play', { ItemIds: requested, StartIndex: 150 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(idRequests().map((batch) => batch.length)).toEqual([80, 80, 41]);
+  expect(idRequests().flat()).toEqual([...ids, 'missing']);
+  expect(media.current.src).toContain('/Audio/id150/');
+  expect(onQueue).toHaveBeenLastCalledWith(
+    [...ids.slice(151), 'id3', 'id199'].map((id) => expect.objectContaining({ id })),
+  );
+});
+it('starts at the requested copy when an item repeats across batches', async () => {
+  const media = mockMedia();
+  const ids = Array.from({ length: 100 }, (_, i) => 'id' + i);
+  sockets[0].message('Play', { ItemIds: [...ids, 'id5', 'id6'], StartIndex: 100 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(media.current.src).toContain('/Audio/id5/');
+  expect(onQueue).toHaveBeenLastCalledWith([expect.objectContaining({ id: 'id6' })]);
+});
+it('sends exactly 80 items in one request and keeps the queue when a batch fails', async () => {
+  mockMedia();
+  const ids = Array.from({ length: 81 }, (_, i) => 'id' + i);
+  sockets[0].message('Play', { ItemIds: ids.slice(0, 80) });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(idRequests()).toHaveLength(1);
+  onQueue.mockClear();
+  const answer = http.getMockImplementation()!;
+  http.mockImplementation(async (url, options) =>
+    new URL(url).searchParams.get('Ids') === 'id80'
+      ? new Response(null, { status: 500 })
+      : answer(url, options),
+  );
+  sockets[0].message('Play', { ItemIds: ids });
+  await vi.advanceTimersByTimeAsync(0);
+  http.mockImplementation(answer);
+  expect(onQueue).not.toHaveBeenCalled();
+  expect(onError).toHaveBeenCalledTimes(1);
 });

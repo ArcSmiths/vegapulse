@@ -19,6 +19,11 @@ LocalHttpServerSpec::~LocalHttpServerSpec() = default;
 
 void LocalHttpServerSpec::aggregateMethods(MethodAggregator<KeplerTurboModule>& methodAggregator) const noexcept {
   methodAggregator.addMethod("startServer", &LocalHttpServerSpec::startServer);
+  methodAggregator.addMethod("startCompanionServer", &LocalHttpServerSpec::startCompanionServer);
+  methodAggregator.addMethod("stopCompanionServer", &LocalHttpServerSpec::stopCompanionServer);
+  methodAggregator.addMethod("isCompanionRunning", &LocalHttpServerSpec::isCompanionRunning);
+  methodAggregator.addMethod("setCompanionState", &LocalHttpServerSpec::setCompanionState);
+  methodAggregator.addMethod("consumeCompanionCommands", &LocalHttpServerSpec::consumeCompanionCommands);
   methodAggregator.addMethod("rotatePairingPin", &LocalHttpServerSpec::rotatePairingPin);
   methodAggregator.addMethod("stopServer", &LocalHttpServerSpec::stopServer);
   methodAggregator.addMethod("consumePairedAuth", &LocalHttpServerSpec::consumePairedAuth);

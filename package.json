@@ -1,8 +1,8 @@
 {
   "name": "vegapulse",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
-  "description": "Open-source 10-foot living-room music player for Amazon Vega OS (Live Radio, Jellyfin, OpenSubsonic, Spotify, Apple Music)",
+  "description": "Open-source 10-foot living-room music player for Amazon Vega OS and Fire OS (Live Radio, Podcasts, Jellyfin, OpenSubsonic, Plex, Audiobookshelf, Spotify, Apple Music)",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -15,6 +15,8 @@
     "typecheck": "npm --prefix web run typecheck",
     "build:vpkg": "node scripts/build-vpkg.mjs",
     "build:vpkg:appstore": "node scripts/build-vpkg.mjs --appstore",
+    "build:apk": "node scripts/build-fireos-apk.mjs",
+    "build:apk:appstore": "node scripts/build-fireos-apk.mjs --appstore",
     "pair:apple": "node scripts/pair-apple-music.mjs",
     "pair": "node scripts/pair-spotify.mjs"
   }

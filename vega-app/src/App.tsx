@@ -19,6 +19,15 @@ import * as React from 'react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 
+import {
+  isNonBlankString,
+  isPrintableString,
+  isHttpUrl,
+  isServerUrl,
+  publicMediaUrl,
+  utf8Bytes,
+} from './mediaUrls';
+
 declare const __VEGAPULSE_APPSTORE_EDITION__: boolean | undefined;
 
 const IS_APPSTORE_EDITION =
@@ -31,9 +40,10 @@ const WEB_ROOT_DIR = '/pkg/assets/web';
 const OAUTH_AUTHORIZE_PREFIX = 'https://accounts.spotify.com/authorize?';
 const OAUTH_CALLBACK_ORIGIN = 'http://127.0.0.1:8888';
 const OAUTH_CALLBACK_PATH = '/callback';
+const UI_PREFS_STORAGE_KEY = 'ui_prefs';
 const ACTIVE_PROVIDER_STORAGE_KEY = 'active_provider';
-const MAX_RADIO_ENTRIES = 200;
-const MAX_RADIO_TEXT_LENGTH = 2048;
+const MAX_MEDIA_ENTRIES = 200;
+const MAX_MEDIA_TEXT_LENGTH = 2048;
 const FULL_EDITION_MESSAGE_TYPES: readonly unknown[] = ['START_OAUTH', 'AUTH_SAVE', 'AUTH_CLEAR'];
 const FULL_EDITION_PROVIDERS: readonly unknown[] = ['spotify', 'apple'];
 
@@ -41,9 +51,21 @@ const ALLOWED_PROVIDER_STORAGE_KEYS = {
   jellyfin: 'jellyfin_auth',
   subsonic: 'subsonic_auth',
   apple: 'apple_auth',
+  plex: 'plex_auth',
+  audiobookshelf: 'audiobookshelf_auth',
+  podcasts: 'podcasts_prefs',
   radio: 'radio_prefs',
 } as const;
-const VALID_ACTIVE_PROVIDERS = ['radio', 'jellyfin', 'subsonic', 'spotify', 'apple'] as const;
+const VALID_ACTIVE_PROVIDERS = [
+  'radio',
+  'podcasts',
+  'plex',
+  'audiobookshelf',
+  'jellyfin',
+  'subsonic',
+  'spotify',
+  'apple',
+] as const;
 
 type StoredProviderId = keyof typeof ALLOWED_PROVIDER_STORAGE_KEYS;
 type PairedProviderId = Exclude<StoredProviderId, 'radio'>;
@@ -56,6 +78,9 @@ const EMPTY_PROVIDER_CONFIGS: ProviderConfigs = {
   subsonic: null,
   apple: null,
   radio: null,
+  plex: null,
+  audiobookshelf: null,
+  podcasts: null,
 };
 
 interface ServerStartResult {
@@ -90,7 +115,9 @@ function safeJsonForInlineScript(value: unknown): string {
 }
 
 function runInAppDocument(scriptBody: string): string {
-  return `if (window === window.top && window.location.origin === ${safeJsonForInlineScript(APP_ORIGIN)} && window.location.pathname === '/') { ${scriptBody} } true;`;
+  return `if (window === window.top && window.location.origin === ${safeJsonForInlineScript(
+    APP_ORIGIN,
+  )} && window.location.pathname === '/') { ${scriptBody} } true;`;
 }
 
 function constantTimeStringEquals(a: string, b: string): boolean {
@@ -179,146 +206,6 @@ function isValidAuthShape(value: Record<string, unknown> | null): boolean {
   );
 }
 
-function isPrintableString(value: unknown): value is string {
-  if (typeof value !== 'string') {
-    return false;
-  }
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function isNonBlankString(value: unknown): value is string {
-  return isPrintableString(value) && value.trim().length > 0;
-}
-
-function isHttpUrl(value: unknown): value is string {
-  return (
-    isNonBlankString(value) &&
-    /^https?:\/\/(?:\[[0-9a-f:.]+\]|[^ /?#@:[\]\\]+)(?::\d{1,5})?(?:[/?#][^\\]*)?$/i.test(value)
-  );
-}
-
-function isIpv4Literal(text: string): boolean {
-  const octets = text.split('.');
-  return (
-    octets.length === 4 &&
-    octets.every((octet) => /^(?:0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255)
-  );
-}
-
-function isIpv6Literal(text: string): boolean {
-  const halves = text.split('::');
-  if (halves.length > 2) {
-    return false;
-  }
-  const groups = halves.flatMap((half) => (half ? half.split(':') : []));
-  const tail = groups[groups.length - 1] ?? '';
-  const hasIpv4Tail = isIpv4Literal(tail) && text.endsWith(tail);
-  const hexGroups = hasIpv4Tail ? groups.slice(0, -1) : groups;
-  const width = hexGroups.length + (hasIpv4Tail ? 2 : 0);
-  return (
-    hexGroups.every((group) => /^[0-9a-f]{1,4}$/i.test(group)) &&
-    (halves.length === 2 ? width < 8 : width === 8)
-  );
-}
-
-function punycodeDigit(char: string): number {
-  return 'abcdefghijklmnopqrstuvwxyz0123456789'.indexOf(char.toLowerCase());
-}
-
-function isDecodedHostCodePoint(codePoint: number): boolean {
-  return (
-    codePoint >= 0xa0 &&
-    codePoint <= 0x10ffff &&
-    !(codePoint >= 0xd800 && codePoint <= 0xdfff) &&
-    String.fromCodePoint(codePoint).trim() !== ''
-  );
-}
-
-// RFC 3492 section 6.2 decoder for the text after "xn--". Every decoded code point is non-ASCII, and the literal
-// ASCII ones are already limited by isHostLabel, so only validity and length are tracked, not positions.
-function isValidPunycodeLabel(encoded: string): boolean {
-  const maxInt = 0x7fffffff;
-  let length = Math.max(encoded.lastIndexOf('-'), 0);
-  let pos = length > 0 ? length + 1 : 0;
-  if (pos >= encoded.length) {
-    return false;
-  }
-
-  let codePoint = 128;
-  let index = 0;
-  let bias = 72;
-  while (pos < encoded.length) {
-    const previousIndex = index;
-    let weight = 1;
-    for (let k = 36; ; k += 36) {
-      const digit = pos < encoded.length ? punycodeDigit(encoded.charAt(pos)) : -1;
-      pos += 1;
-      if (digit < 0 || digit > Math.floor((maxInt - index) / weight)) {
-        return false;
-      }
-      index += digit * weight;
-      const threshold = Math.min(Math.max(k - bias, 1), 26);
-      if (digit < threshold) {
-        break;
-      }
-      if (weight > Math.floor(maxInt / (36 - threshold))) {
-        return false;
-      }
-      weight *= 36 - threshold;
-    }
-
-    length += 1;
-    let delta = Math.floor((index - previousIndex) / (previousIndex === 0 ? 700 : 2));
-    delta += Math.floor(delta / length);
-    bias = 0;
-    for (; delta > 455; bias += 36) {
-      delta = Math.floor(delta / 35);
-    }
-    bias += Math.floor((36 * delta) / (delta + 38));
-
-    codePoint += Math.floor(index / length);
-    if (!isDecodedHostCodePoint(codePoint)) {
-      return false;
-    }
-    index = (index % length) + 1;
-  }
-  return true;
-}
-
-function isHostLabel(label: string): boolean {
-  return (
-    /^[a-z0-9_-]+$/i.test(label) &&
-    (!/^xn--/i.test(label) || isValidPunycodeLabel(label.slice(4)))
-  );
-}
-
-function isHostName(host: string): boolean {
-  const labels = host.replace(/\.$/, '').split('.');
-  const endsInNumber = /^(?:\d+|0x[0-9a-f]*)$/i.test(labels[labels.length - 1]);
-  return labels.every(isHostLabel) && (!endsInNumber || isIpv4Literal(host));
-}
-
-// React Native's URL class does not validate hosts and misreads "@" in paths as credentials, so this
-// parses the address directly. Keep in step with isServerUrl in LocalHttpServer.cpp.
-function isServerUrl(value: unknown): value is string {
-  if (!isPrintableString(value)) {
-    return false;
-  }
-  const match = /^https?:\/\/(?:\[([^\]/]*)\]|([^:/]*))(?::(\d{1,5}))?(?:\/[^ \\?#]*)?$/.exec(value);
-  if (!match) {
-    return false;
-  }
-  const [, ipv6, hostName, port] = match;
-  const hostIsValid = ipv6 === undefined ? isHostName(hostName) : isIpv6Literal(ipv6);
-  return hostIsValid && (port === undefined || (Number(port) > 0 && Number(port) <= 65535));
-}
-
 function isPositiveFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
@@ -353,8 +240,8 @@ function isValidAppleShape(value: unknown): value is ProviderConfig {
   );
 }
 
-function isBoundedRadioText(value: unknown): value is string {
-  return isNonBlankString(value) && value.length <= MAX_RADIO_TEXT_LENGTH;
+function isBoundedMediaText(value: unknown): value is string {
+  return isNonBlankString(value) && value.length <= MAX_MEDIA_TEXT_LENGTH;
 }
 
 function isValidRadioStation(value: unknown): boolean {
@@ -364,35 +251,133 @@ function isValidRadioStation(value: unknown): boolean {
   const optionalText = [value.genre, value.codec, value.country];
   const optionalUrls = [value.favicon, value.homepage];
   return (
-    isBoundedRadioText(value.id) &&
-    isBoundedRadioText(value.name) &&
-    isBoundedRadioText(value.streamUrl) &&
+    isBoundedMediaText(value.id) &&
+    isBoundedMediaText(value.name) &&
+    isBoundedMediaText(value.streamUrl) &&
     isHttpUrl(value.streamUrl) &&
     optionalText.every(
       (text) =>
-        text === undefined || (isPrintableString(text) && text.length <= MAX_RADIO_TEXT_LENGTH),
+        text === undefined || (isPrintableString(text) && text.length <= MAX_MEDIA_TEXT_LENGTH),
     ) &&
-    optionalUrls.every((url) => url === undefined || (isBoundedRadioText(url) && isHttpUrl(url)))
+    optionalUrls.every((url) => url === undefined || (isBoundedMediaText(url) && isHttpUrl(url)))
   );
 }
 
 function isBoundedArrayOf(value: unknown, isValidItem: (item: unknown) => boolean): boolean {
-  return Array.isArray(value) && value.length <= MAX_RADIO_ENTRIES && value.every(isValidItem);
+  return Array.isArray(value) && value.length <= MAX_MEDIA_ENTRIES && value.every(isValidItem);
 }
 
 function isValidRadioPrefsShape(value: unknown): value is ProviderConfig {
   return (
     isRecord(value) &&
-    (value.favorites === undefined || isBoundedArrayOf(value.favorites, isBoundedRadioText)) &&
+    (value.favorites === undefined || isBoundedArrayOf(value.favorites, isBoundedMediaText)) &&
     (value.customStations === undefined ||
       isBoundedArrayOf(value.customStations, isValidRadioStation))
   );
 }
 
+function tokenConfig(required: string[], optional: string[]) {
+  return (value: unknown): value is ProviderConfig =>
+    isRecord(value) &&
+    isServerUrl(value.serverUrl) &&
+    required.every((key) => isNonBlankString(value[key])) &&
+    Object.keys(value).every(
+      (key) =>
+        key === 'serverUrl' ||
+        required.includes(key) ||
+        (optional.includes(key) && isPrintableString(value[key])),
+    );
+}
+
+function podcastUrl(value: unknown): boolean {
+  return publicMediaUrl(value) && value.startsWith('https://');
+}
+
+function validFeed(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    Object.keys(value).every((key) => ['id', 'url', 'title', 'artwork', 'author'].includes(key)) &&
+    isBoundedMediaText(value.id) &&
+    isBoundedMediaText(value.title) &&
+    podcastUrl(value.url) &&
+    (value.author === undefined || isBoundedMediaText(value.author)) &&
+    (value.artwork === undefined || podcastUrl(value.artwork))
+  );
+}
+
+function validProgress(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    Object.keys(value).length === 3 &&
+    [value.positionMs, value.durationMs, value.updatedAt].every(
+      (field) => typeof field === 'number' && Number.isFinite(field) && field >= 0,
+    )
+  );
+}
+
+function validPodcasts(value: unknown): value is ProviderConfig {
+  return (
+    isRecord(value) &&
+    Object.keys(value).every((key) => ['feeds', 'progress', 'favorites'].includes(key)) &&
+    isBoundedArrayOf(value.feeds, validFeed) &&
+    isRecord(value.progress) &&
+    Object.keys(value.progress).length <= 500 &&
+    Object.entries(value.progress).every(
+      ([id, entry]) => isBoundedMediaText(id) && validProgress(entry),
+    ) &&
+    (value.favorites === undefined || isBoundedArrayOf(value.favorites, isBoundedMediaText))
+  );
+}
+
+function validUiPrefs(value: unknown): value is ProviderConfig {
+  return (
+    isRecord(value) &&
+    Object.keys(value).length === 6 &&
+    typeof value.ambientTheme === 'string' &&
+    ['classic', 'kinetic', 'vinyl', 'hifi'].includes(value.ambientTheme) &&
+    typeof value.eqPreset === 'string' &&
+    ['flat', 'tv', 'bass', 'vocal', 'night'].includes(value.eqPreset) &&
+    typeof value.crossfadeSeconds === 'number' &&
+    value.crossfadeSeconds >= 0 &&
+    value.crossfadeSeconds <= 12 &&
+    typeof value.replayGainEnabled === 'boolean' &&
+    typeof value.oledDimOnSleep === 'boolean' &&
+    typeof value.playbackRate === 'number' &&
+    value.playbackRate >= 0.5 &&
+    value.playbackRate <= 3
+  );
+}
+
+const STATE_FIELDS = new Set([
+  'title',
+  'artist',
+  'album',
+  'providerName',
+  'deviceName',
+  'playing',
+  'isPlaying',
+  'paused',
+  'canSeek',
+  'isLive',
+  'positionMs',
+  'durationMs',
+  'sleepRemainingMs',
+  'playbackRate',
+  'volume',
+  'provider',
+  'activeProvider',
+  'ambientTheme',
+  'eqPreset',
+  'sleepTimer',
+]);
+
 const PROVIDER_CONFIG_VALIDATORS: Record<
   StoredProviderId,
   (value: unknown) => value is ProviderConfig
 > = {
+  plex: tokenConfig(['authToken', 'clientId'], ['serverName', 'username', 'machineIdentifier']),
+  audiobookshelf: tokenConfig(['token'], ['userId', 'username', 'serverName']),
+  podcasts: validPodcasts,
   jellyfin: isValidJellyfinShape,
   subsonic: isValidSubsonicShape,
   apple: isValidAppleShape,
@@ -437,17 +422,14 @@ function sanitizeDiagnostics(raw: unknown): Record<string, unknown> {
     isSecureContext: Boolean(src.isSecureContext),
     origin: typeof src.origin === 'string' ? src.origin : 'unknown',
     userAgent: typeof src.userAgent === 'string' ? src.userAgent.slice(0, 240) : '',
-    widevineSupported:
-      typeof src.widevineSupported === 'boolean' ? src.widevineSupported : null,
-    widevineDetail:
-      typeof src.widevineDetail === 'string' ? src.widevineDetail.slice(0, 800) : '',
+    widevineSupported: typeof src.widevineSupported === 'boolean' ? src.widevineSupported : null,
+    widevineDetail: typeof src.widevineDetail === 'string' ? src.widevineDetail.slice(0, 800) : '',
     sdkLoaded: Boolean(src.sdkLoaded),
     sdkReady: Boolean(src.sdkReady),
     deviceId: typeof src.deviceId === 'string' ? src.deviceId.slice(0, 128) : null,
     audioActivated: Boolean(src.audioActivated),
     lastError: typeof src.lastError === 'string' ? src.lastError.slice(0, 240) : null,
-    lastErrorType:
-      typeof src.lastErrorType === 'string' ? src.lastErrorType.slice(0, 64) : null,
+    lastErrorType: typeof src.lastErrorType === 'string' ? src.lastErrorType.slice(0, 64) : null,
     httpServerUrl: typeof src.httpServerUrl === 'string' ? src.httpServerUrl.slice(0, 64) : null,
   };
 }
@@ -471,6 +453,13 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
   const [initialDeviceName, setInitialDeviceName] = useState<string | undefined>(undefined);
   const [providerConfigs, setProviderConfigs] = useState<ProviderConfigs>(EMPTY_PROVIDER_CONFIGS);
   const [activeProvider, setActiveProvider] = useState<ActiveProviderId | null>(null);
+  const [uiPrefs, setUiPrefs] = useState<ProviderConfig | null>(null);
+  const [companionStatus, setCompanionStatus] = useState<ProviderConfig>({active: false});
+  const remoteTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const clearRemoteTimer = useCallback(() => {
+    if (remoteTimer.current !== null) clearInterval(remoteTimer.current);
+    remoteTimer.current = null;
+  }, []);
   const [oauthUrl, setOauthUrl] = useState<string | null>(null);
   const [initialized, setInitialized] = useState(false);
 
@@ -512,7 +501,12 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
         subsonic: readStoredProviderConfig('subsonic'),
         apple: appstoreEdition ? null : readStoredProviderConfig('apple'),
         radio: readStoredProviderConfig('radio'),
+        podcasts: readStoredProviderConfig('podcasts'),
+        plex: readStoredProviderConfig('plex'),
+        audiobookshelf: readStoredProviderConfig('audiobookshelf'),
       };
+      const savedPrefs = parseStoredJson(LocalHttpServer.readStorage(UI_PREFS_STORAGE_KEY));
+      setUiPrefs(validUiPrefs(savedPrefs) ? savedPrefs : null);
       const rawActiveProvider = LocalHttpServer.readStorage(ACTIVE_PROVIDER_STORAGE_KEY);
       if (
         isActiveProviderId(rawActiveProvider) &&
@@ -541,6 +535,7 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
     setInitialDeviceName(savedName);
     setProviderConfigs(savedProviders);
     setActiveProvider(savedActiveProvider);
+    setCompanionStatus({active: false});
     setInitialized(true);
 
     if (!startResult.ok) {
@@ -549,19 +544,29 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
 
     return () => {
       bridgeTokenRef.current = null;
+      clearRemoteTimer();
+      try {
+        LocalHttpServer.stopCompanionServer();
+      } catch {
+        console.warn('[VegaPulse] Remote shutdown failed');
+      }
       try {
         LocalHttpServer.stopServer();
       } catch {
         // Ignore shutdown errors
       }
     };
-  }, [appstoreEdition]);
+  }, [appstoreEdition, clearRemoteTimer]);
 
   const injectedBridgeScript = useMemo(() => {
     const bridgePayload = {
       auth: appstoreEdition ? null : initialAuth,
       deviceName: initialDeviceName,
       providers: providerConfigs,
+      platform: 'vega',
+      supportsPublicRssFetch: false,
+      uiPrefs,
+      companionStatus,
       activeProvider,
       bridgeToken,
       pairing: {
@@ -573,9 +578,7 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
         isNativeHost: true,
       },
     };
-    return runInAppDocument(
-      `window.__VEGA_BRIDGE__ = ${safeJsonForInlineScript(bridgePayload)};`,
-    );
+    return runInAppDocument(`window.__VEGA_BRIDGE__ = ${safeJsonForInlineScript(bridgePayload)};`);
   }, [
     activeProvider,
     appstoreEdition,
@@ -585,6 +588,8 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
     pairingExpiresAtMs,
     pairingPin,
     providerConfigs,
+    uiPrefs,
+    companionStatus,
     serverInfo.ok,
   ]);
 
@@ -595,16 +600,52 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
   const notifyHostError = useCallback(
     (message: string) => {
       notifyMainWebView(
-        `window.__onVegaHostError && window.__onVegaHostError(${safeJsonForInlineScript(message)});`,
+        `window.__onVegaHostError && window.__onVegaHostError(${safeJsonForInlineScript(
+          message,
+        )});`,
       );
     },
     [notifyMainWebView],
   );
 
+  const hostEvent = useCallback(
+    (event: ProviderConfig) => {
+      notifyMainWebView(
+        `window.__onVegaHostEvent && window.__onVegaHostEvent(${safeJsonForInlineScript(event)});`,
+      );
+    },
+    [notifyMainWebView],
+  );
+
+  const updateRemote = useCallback(
+    (status: ProviderConfig) => {
+      setCompanionStatus(status);
+      hostEvent({type: 'COMPANION_STATUS', payload: status});
+    },
+    [hostEvent],
+  );
+
+  const saveUiPrefs = useCallback(
+    (prefs: unknown) => {
+      if (
+        !validUiPrefs(prefs) ||
+        !LocalHttpServer.writeStorage(UI_PREFS_STORAGE_KEY, JSON.stringify(prefs))
+      ) {
+        notifyHostError('Unable to save display and audio settings.');
+        return false;
+      }
+      setUiPrefs(prefs);
+      return true;
+    },
+    [notifyHostError],
+  );
+
   const deliverOAuthCallback = useCallback(
     (payload: OAuthCallbackPayload) => {
       notifyMainWebView(
-        `window.__onSpotifyOAuthCallback && window.__onSpotifyOAuthCallback(${safeJsonForInlineScript(payload)});`,
+        `window.__onSpotifyOAuthCallback && window.__onSpotifyOAuthCallback(${safeJsonForInlineScript(
+          payload,
+        )});`,
       );
     },
     [notifyMainWebView],
@@ -633,6 +674,14 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
         if (!isValidAuthShape(parsed)) {
           const provider = parsed?.provider;
           const auth = parsed?.auth;
+          if (provider === 'ui_prefs') {
+            if (saveUiPrefs(auth)) {
+              setPairingPin(null);
+              setPairingExpiresAtMs(null);
+              hostEvent({type: 'UI_PREFS_UPDATED', payload: auth});
+            }
+            return;
+          }
           if (!isPairedProviderId(provider) || !PROVIDER_CONFIG_VALIDATORS[provider](auth)) {
             console.error('[VegaPulse][Pair] Rejected invalid auth payload');
             return;
@@ -651,7 +700,9 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
           setPairingPin(null);
           setPairingExpiresAtMs(null);
           notifyMainWebView(
-            `window.__onVegaProviderPaired && window.__onVegaProviderPaired(${safeJsonForInlineScript({provider, auth})});`,
+            `window.__onVegaProviderPaired && window.__onVegaProviderPaired(${safeJsonForInlineScript(
+              {provider, auth},
+            )});`,
           );
           console.info(`[VegaPulse][Pair] Persisted and delivered paired ${provider} credentials`);
           return;
@@ -666,15 +717,17 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
         setPairingPin(null);
         setPairingExpiresAtMs(null);
         notifyMainWebView(
-          `window.__onVegaAuthUpdated && window.__onVegaAuthUpdated(${safeJsonForInlineScript(parsed)});`,
+          `window.__onVegaAuthUpdated && window.__onVegaAuthUpdated(${safeJsonForInlineScript(
+            parsed,
+          )});`,
         );
         console.info('[VegaPulse][Pair] Persisted and delivered paired Spotify session');
       } catch (err) {
-        console.error('[VegaPulse][Pair] Poll error:', String(err));
+        console.error('[VegaPulse][Pair] Poll error');
       }
     }, 1500);
     return () => clearInterval(timer);
-  }, [appstoreEdition, notifyHostError, notifyMainWebView, serverInfo.ok]);
+  }, [appstoreEdition, notifyHostError, notifyMainWebView, serverInfo.ok, saveUiPrefs, hostEvent]);
 
   // Forward hardware Fire TV remote media keys (and allow Back to dismiss isolated OAuth modal)
   const handleTvEvent = useCallback(
@@ -696,15 +749,14 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
         return;
       }
       const now = Date.now();
-      if (
-        lastMediaEventRef.current.key === eventType &&
-        now - lastMediaEventRef.current.ts < 150
-      ) {
+      if (lastMediaEventRef.current.key === eventType && now - lastMediaEventRef.current.ts < 150) {
         return;
       }
       lastMediaEventRef.current = {key: eventType, ts: now};
       notifyMainWebView(
-        `window.__onVegaMediaKey && window.__onVegaMediaKey(${safeJsonForInlineScript(eventType)});`,
+        `window.__onVegaMediaKey && window.__onVegaMediaKey(${safeJsonForInlineScript(
+          eventType,
+        )});`,
       );
     },
     [notifyMainWebView, oauthUrl],
@@ -737,8 +789,8 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
   const handleMainMessage = useCallback(
     (event: WebViewMessageEvent) => {
       const senderUrl = event?.nativeEvent?.url ?? '';
-      if (senderUrl && !isTrustedAppUrl(senderUrl)) {
-        console.warn('[VegaPulse][Security] Ignored message from untrusted origin:', senderUrl);
+      if (senderUrl && senderUrl !== APP_URL) {
+        console.warn('[VegaPulse][Security] Ignored message from untrusted origin');
         return;
       }
       const raw = event?.nativeEvent?.data ?? '';
@@ -764,7 +816,84 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
           console.warn('[VegaPulse][Security] Rejected a message this edition does not support');
           return;
         }
+        if (senderUrl !== APP_URL && msg.type !== 'DIAGNOSTICS') return;
         switch (msg.type) {
+          case 'UI_PREFS_SAVE':
+            saveUiPrefs(isRecord(msg.payload) ? msg.payload.prefs : undefined);
+            break;
+          case 'COMPANION_START': {
+            clearRemoteTimer();
+            try {
+              const info = parseStoredJson(LocalHttpServer.startCompanionServer(18889));
+              if (!info || info.ok !== true) {
+                updateRemote({active: false, error: info?.error ?? 'Could not start remote'});
+                return;
+              }
+              const {port, lanIp, url, pin, expiresAtMs} = info;
+              updateRemote({active: true, port, lanIp, url, pin, expiresAtMs});
+              remoteTimer.current = setInterval(() => {
+                try {
+                  if (!LocalHttpServer.isCompanionRunning()) {
+                    clearRemoteTimer();
+                    updateRemote({active: false});
+                    return;
+                  }
+                  const commands: unknown = JSON.parse(LocalHttpServer.consumeCompanionCommands());
+                  if (!Array.isArray(commands)) return;
+                  for (const command of commands) {
+                    if (
+                      !isRecord(command) ||
+                      (appstoreEdition && FULL_EDITION_PROVIDERS.includes(command.provider))
+                    )
+                      continue;
+                    hostEvent({type: 'COMPANION_COMMAND', payload: command});
+                  }
+                } catch {
+                  notifyHostError('Unable to receive remote commands.');
+                }
+              }, 500);
+            } catch {
+              updateRemote({active: false, error: 'Could not start remote'});
+            }
+            break;
+          }
+          case 'COMPANION_STOP':
+            LocalHttpServer.stopCompanionServer();
+            clearRemoteTimer();
+            updateRemote({active: false});
+            break;
+          case 'COMPANION_STATE_UPDATE': {
+            if (
+              !isRecord(msg.payload) ||
+              remoteTimer.current === null ||
+              (appstoreEdition && FULL_EDITION_PROVIDERS.includes(msg.payload.activeProvider))
+            )
+              return;
+            if (
+              !Object.entries(msg.payload).every(
+                ([key, value]) =>
+                  STATE_FIELDS.has(key) &&
+                  ['string', 'boolean', 'number'].includes(typeof value) &&
+                  !(typeof value === 'string' && value.includes(expectedToken)),
+              )
+            )
+              return;
+            const json = JSON.stringify(msg.payload);
+            if (utf8Bytes(json) <= 32768) LocalHttpServer.setCompanionState(json);
+            break;
+          }
+          case 'FETCH_PUBLIC_RSS': {
+            if (!isRecord(msg.payload)) return;
+            const {requestId} = msg.payload;
+            if (!isNonBlankString(requestId) || requestId.length > 128) return;
+            hostEvent({
+              type: 'FETCH_PUBLIC_RSS_RESULT',
+              requestId,
+              ok: false,
+              error: 'Public RSS host fetch is unavailable on Vega OS.',
+            });
+            break;
+          }
           case 'READY':
             break;
           case 'AUTH_SAVE': {
@@ -876,7 +1005,9 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
                 setPairingPin(parsed.pin);
                 setPairingExpiresAtMs(parsed.expiresAtMs ?? null);
                 notifyMainWebView(
-                  `window.__onVegaPairingUpdated && window.__onVegaPairingUpdated(${safeJsonForInlineScript({pin: parsed.pin, expiresAtMs: parsed.expiresAtMs ?? null})});`,
+                  `window.__onVegaPairingUpdated && window.__onVegaPairingUpdated(${safeJsonForInlineScript(
+                    {pin: parsed.pin, expiresAtMs: parsed.expiresAtMs ?? null},
+                  )});`,
                 );
               }
             } catch (err) {
@@ -899,7 +1030,7 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
             const safeDiag = sanitizeDiagnostics(msg.payload);
             const serialized = JSON.stringify(safeDiag);
             LocalHttpServer.setDiagnostics(serialized);
-            console.info('[VegaPulse][Diag]', serialized);
+
             break;
           }
           default:
@@ -909,11 +1040,19 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
         console.warn('[VegaPulse][WebMsg] Ignored non-JSON bridge message');
       }
     },
-    [appstoreEdition, notifyHostError, notifyMainWebView],
+    [
+      appstoreEdition,
+      notifyHostError,
+      notifyMainWebView,
+      saveUiPrefs,
+      clearRemoteTimer,
+      updateRemote,
+      hostEvent,
+    ],
   );
 
   const handleSslError = useCallback((error: SslErrorData, callback?: OnSslErrorCallback) => {
-    console.error(`[VegaPulse][onSslError]: (${error?.code}: ${error?.url}) ${error?.description}`);
+    console.error(`[VegaPulse][onSslError]: (${error?.code})`);
     if (callback && typeof callback.cancel === 'function') {
       callback.cancel();
     }
@@ -952,7 +1091,7 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
         onShouldStartLoadWithRequest={(request: ShouldStartLoadRequest) => {
           const allowed = isTrustedAppUrl(request?.url);
           if (!allowed) {
-            console.warn('[VegaPulse][NavBlocked]', request?.url);
+            console.warn('[VegaPulse][NavBlocked]');
           }
           return allowed;
         }}
@@ -966,22 +1105,12 @@ export const App = ({appstoreEdition = IS_APPSTORE_EDITION}: AppProps) => {
         source={{
           uri: APP_URL,
         }}
-        onLoad={(event: WebViewNavigationEvent) => {
-          console.info('[VegaPulse] Page loading completed:', event?.nativeEvent?.url);
-          hideSplashScreenCallback();
+        onLoad={() => hideSplashScreenCallback()}
+        onError={({nativeEvent: {code}}: WebViewErrorEvent) => {
+          console.error(`[VegaPulse][onError] ${code}`);
         }}
-        onLoadStart={(event: WebViewNavigationEvent) => {
-          console.info('[VegaPulse] Page loading started:', event?.nativeEvent?.url);
-        }}
-        onError={({nativeEvent: {code, url, description}}: WebViewErrorEvent) => {
-          console.error(`[VegaPulse][onError]: (${code}: ${url}) ${description}`);
-        }}
-        onHttpError={({
-          nativeEvent: {url, statusCode: code, description, isMainFrame},
-        }: WebViewHttpErrorEvent) => {
-          console.error(
-            `[VegaPulse][onHttpError]: (${code}: ${url}) ${description} main=${isMainFrame}`,
-          );
+        onHttpError={({nativeEvent: {statusCode, isMainFrame}}: WebViewHttpErrorEvent) => {
+          console.error(`[VegaPulse][onHttpError] ${statusCode} main=${isMainFrame}`);
         }}
         onSslError={handleSslError}
       />

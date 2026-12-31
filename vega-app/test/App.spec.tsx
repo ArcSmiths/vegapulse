@@ -37,6 +37,13 @@ jest.mock('@arcsmiths/vega-local-server', () => ({
       JSON.stringify({pin: '739104', expiresAtMs: Date.now() + 600000}),
     ),
     stopServer: jest.fn(),
+    startCompanionServer: jest.fn(() =>
+      JSON.stringify({ok: true, port: 18889, pin: '345678', url: 'http://192.168.1.8:18889/'}),
+    ),
+    stopCompanionServer: jest.fn(),
+    isCompanionRunning: jest.fn(() => true),
+    consumeCompanionCommands: jest.fn(() => '[]'),
+    setCompanionState: jest.fn(),
     consumePairedAuth: jest.fn(() => ''),
     setDiagnostics: jest.fn(),
     readStorage: jest.fn(() => ''),
@@ -56,7 +63,7 @@ jest.mock('@amazon-devices/react-native-kepler', () => ({
 
 beforeEach(() => {
   mockWebViewProps = [];
-  mockInject.mockClear();
+  jest.clearAllMocks();
   (LocalHttpServer.writeStorage as jest.Mock).mockClear();
   (LocalHttpServer.writeStorage as jest.Mock).mockReturnValue(true);
   (LocalHttpServer.setDiagnostics as jest.Mock).mockClear();
@@ -73,7 +80,9 @@ describe('App security isolation', () => {
     expect(main.onShouldStartLoadWithRequest({url: 'http://127.0.0.1:18888/'})).toBe(true);
     expect(main.onShouldStartLoadWithRequest({url: 'http://127.0.0.1:18888/search'})).toBe(true);
     expect(main.onShouldStartLoadWithRequest({url: 'https://evil.example/'})).toBe(false);
-    expect(main.onShouldStartLoadWithRequest({url: 'http://127.0.0.1:18888.evil.com/'})).toBe(false);
+    expect(main.onShouldStartLoadWithRequest({url: 'http://127.0.0.1:18888.evil.com/'})).toBe(
+      false,
+    );
   });
 
   it('ignores onMessage events from untrusted origins even with valid bridge token', () => {
@@ -207,9 +216,7 @@ describe('App security isolation', () => {
       expect(allowed).toBe(false);
     });
 
-    expect(mockInject).toHaveBeenCalledWith(
-      expect.stringContaining('__onSpotifyOAuthCallback'),
-    );
+    expect(mockInject).toHaveBeenCalledWith(expect.stringContaining('__onSpotifyOAuthCallback'));
     expect(mockInject).toHaveBeenCalledWith(expect.stringContaining('c123'));
   });
 
@@ -217,7 +224,10 @@ describe('App security isolation', () => {
     render(<App />);
     const main = mockWebViewProps[mockWebViewProps.length - 1];
     const cancel = jest.fn();
-    main.onSslError({code: -1, url: 'https://bad.example', description: 'bad cert'}, {cancel, proceed: jest.fn()});
+    main.onSslError(
+      {code: -1, url: 'https://bad.example', description: 'bad cert'},
+      {cancel, proceed: jest.fn()},
+    );
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
@@ -225,7 +235,9 @@ describe('App security isolation', () => {
     render(<App />);
     const main = mockWebViewProps[mockWebViewProps.length - 1];
     expect(main.injectedJavaScriptBeforeContentLoaded).toContain('window === window.top');
-    expect(main.injectedJavaScriptBeforeContentLoaded).toContain("window.location.pathname === '/'");
+    expect(main.injectedJavaScriptBeforeContentLoaded).toContain(
+      "window.location.pathname === '/'",
+    );
 
     act(() => {
       main.onMessage({
@@ -291,7 +303,7 @@ const RADIO = {
 const SPOTIFY_SESSION = {
   clientId: 'cid',
   accessToken: 'tok',
-  refreshToken: 'ref',
+  refreshToken: 'fixture-spotify-refresh',
   expiresAt: 1893456000000,
 };
 const STORAGE_KEYS = {
@@ -345,17 +357,20 @@ describe('Music provider storage bridge', () => {
     ['apple', {developerToken: 'd', musicUserToken: 'm'}],
     ['radio', RADIO],
     ['radio', {}],
-  ] as const)('persists valid %s settings and exposes them on the next bridge injection', (provider, config) => {
-    render(<App />);
-    sendBridgeMessage('PROVIDER_SAVE', {provider, config});
-    expect(LocalHttpServer.writeStorage).toHaveBeenCalledTimes(1);
-    expect(LocalHttpServer.writeStorage).toHaveBeenCalledWith(
-      STORAGE_KEYS[provider],
-      JSON.stringify(config),
-    );
-    expect(mockInject).not.toHaveBeenCalled();
-    expect(injectedBridge().providers[provider]).toEqual(config);
-  });
+  ] as const)(
+    'persists valid %s settings and exposes them on the next bridge injection',
+    (provider, config) => {
+      render(<App />);
+      sendBridgeMessage('PROVIDER_SAVE', {provider, config});
+      expect(LocalHttpServer.writeStorage).toHaveBeenCalledTimes(1);
+      expect(LocalHttpServer.writeStorage).toHaveBeenCalledWith(
+        STORAGE_KEYS[provider],
+        JSON.stringify(config),
+      );
+      expect(mockInject).not.toHaveBeenCalled();
+      expect(injectedBridge().providers[provider]).toEqual(config);
+    },
+  );
 
   it('notifies the WebView and keeps prior state when a provider write fails', () => {
     render(<App />);
@@ -480,7 +495,9 @@ describe('Music provider storage bridge', () => {
       radio_prefs: 'not json',
       active_provider: 'jellyfin',
     };
-    (LocalHttpServer.readStorage as jest.Mock).mockImplementation((key: string) => stored[key] ?? '');
+    (LocalHttpServer.readStorage as jest.Mock).mockImplementation(
+      (key: string) => stored[key] ?? '',
+    );
     render(<App />);
     const bridge = injectedBridge();
     expect(bridge.providers).toEqual({
@@ -488,6 +505,9 @@ describe('Music provider storage bridge', () => {
       subsonic: SUBSONIC,
       apple: null,
       radio: null,
+      plex: null,
+      audiobookshelf: null,
+      podcasts: null,
     });
     expect(bridge.activeProvider).toBe('jellyfin');
 
@@ -511,7 +531,11 @@ describe('Music provider storage bridge', () => {
     render(<App />);
     sendBridgeMessage('ACTIVE_PROVIDER_SAVE', {provider: 'radio'});
     const script = mockInject.mock.calls[0][0];
-    for (const pathname of ['/spotify-embed.html', '/%73potify-embed.html', '//spotify-embed.html']) {
+    for (const pathname of [
+      '/spotify-embed.html',
+      '/%73potify-embed.html',
+      '//spotify-embed.html',
+    ]) {
       const onHostError = jest.fn();
       runInPage(script, {pathname, __onVegaHostError: onHostError});
       expect(onHostError).not.toHaveBeenCalled();
@@ -628,21 +652,27 @@ describe('Music provider storage bridge', () => {
       }
       expect(LocalHttpServer.writeStorage).not.toHaveBeenCalled();
       sendBridgeMessage('AUTH_SAVE', SPOTIFY_SESSION);
-      expect(LocalHttpServer.writeStorage).toHaveBeenCalledWith('auth', JSON.stringify(SPOTIFY_SESSION));
+      expect(LocalHttpServer.writeStorage).toHaveBeenCalledWith(
+        'auth',
+        JSON.stringify(SPOTIFY_SESSION),
+      );
     },
   );
 
-  it.each(['secret', '', null])('never persists or exposes a Jellyfin password (%j)', (password) => {
-    const config = {...JELLYFIN, password};
-    (LocalHttpServer.readStorage as jest.Mock).mockImplementation((key: string) =>
-      key === 'jellyfin_auth' ? JSON.stringify(config) : '',
-    );
-    render(<App />);
-    expect(injectedBridge().providers.jellyfin).toBeNull();
-    sendBridgeMessage('PROVIDER_SAVE', {provider: 'jellyfin', config});
-    expect(LocalHttpServer.writeStorage).not.toHaveBeenCalled();
-    expect(mockInject).toHaveBeenCalledWith(expect.stringContaining('__onVegaHostError'));
-  });
+  it.each(['secret', '', null])(
+    'never persists or exposes a Jellyfin password (%j)',
+    (password) => {
+      const config = {...JELLYFIN, password};
+      (LocalHttpServer.readStorage as jest.Mock).mockImplementation((key: string) =>
+        key === 'jellyfin_auth' ? JSON.stringify(config) : '',
+      );
+      render(<App />);
+      expect(injectedBridge().providers.jellyfin).toBeNull();
+      sendBridgeMessage('PROVIDER_SAVE', {provider: 'jellyfin', config});
+      expect(LocalHttpServer.writeStorage).not.toHaveBeenCalled();
+      expect(mockInject).toHaveBeenCalledWith(expect.stringContaining('__onVegaHostError'));
+    },
+  );
 
   it('ignores an unrecognized stored active provider', () => {
     (LocalHttpServer.readStorage as jest.Mock).mockImplementation((key: string) =>
@@ -701,7 +731,10 @@ describe('Companion pairing delivery', () => {
 
   it('keeps delivering legacy Spotify payloads through the auth callback', () => {
     deliverPairedPayload(SPOTIFY_SESSION);
-    expect(LocalHttpServer.writeStorage).toHaveBeenCalledWith('auth', JSON.stringify(SPOTIFY_SESSION));
+    expect(LocalHttpServer.writeStorage).toHaveBeenCalledWith(
+      'auth',
+      JSON.stringify(SPOTIFY_SESSION),
+    );
     const onAuthUpdated = jest.fn();
     runInPage(mockInject.mock.calls[0][0], {__onVegaAuthUpdated: onAuthUpdated});
     expect(onAuthUpdated).toHaveBeenCalledWith(SPOTIFY_SESSION);
@@ -784,7 +817,9 @@ describe('Appstore edition', () => {
   };
 
   function mockStorage(values: Record<string, string>) {
-    (LocalHttpServer.readStorage as jest.Mock).mockImplementation((key: string) => values[key] ?? '');
+    (LocalHttpServer.readStorage as jest.Mock).mockImplementation(
+      (key: string) => values[key] ?? '',
+    );
   }
 
   it.each(['spotify', 'apple'])(
@@ -808,6 +843,9 @@ describe('Appstore edition', () => {
         subsonic: SUBSONIC,
         apple: null,
         radio: null,
+        plex: null,
+        audiobookshelf: null,
+        podcasts: null,
       });
       const script = latestWebView().injectedJavaScriptBeforeContentLoaded;
       expect(script).not.toContain(SPOTIFY_SESSION.refreshToken);
@@ -816,7 +854,10 @@ describe('Appstore edition', () => {
   );
 
   it.each([
-    ['START_OAUTH', {authorizeUrl: 'https://accounts.spotify.com/authorize?client_id=test&state=abc'}],
+    [
+      'START_OAUTH',
+      {authorizeUrl: 'https://accounts.spotify.com/authorize?client_id=test&state=abc'},
+    ],
     ['AUTH_SAVE', SPOTIFY_SESSION],
     ['AUTH_CLEAR', undefined],
     ['PROVIDER_SAVE', {provider: 'apple', config: APPLE}],
@@ -847,6 +888,9 @@ describe('Appstore edition', () => {
       subsonic: SUBSONIC,
       apple: null,
       radio: RADIO,
+      plex: null,
+      audiobookshelf: null,
+      podcasts: null,
     });
   });
 
@@ -877,4 +921,227 @@ describe('Appstore edition', () => {
       assign(previous);
     }
   });
+});
+
+const plex = {serverUrl: 'https://plex.lan', clientId: 'tv', authToken: 'test'};
+const bookshelf = {serverUrl: 'http://nas:9090', token: 'test'};
+const podcastFeed = {
+  id: 'test',
+  url: 'https://feeds.example.com/test',
+  title: 'Test',
+  artwork: 'https://example.com/cover.png',
+  author: 'Host',
+};
+const episode = {positionMs: 25.5, durationMs: 100, updatedAt: 0};
+const podcasts = {
+  feeds: [podcastFeed],
+  progress: {episode},
+  favorites: ['episode'],
+};
+const prefs = {
+  ambientTheme: 'vinyl',
+  eqPreset: 'vocal',
+  crossfadeSeconds: 5,
+  replayGainEnabled: true,
+  oledDimOnSleep: false,
+  playbackRate: 1.25,
+};
+
+function hostEvents() {
+  const callback = jest.fn();
+  for (const [script] of mockInject.mock.calls) runInPage(script, {__onVegaHostEvent: callback});
+  return callback.mock.calls.map(([event]) => event);
+}
+
+describe('Vega 0.4 bridge', () => {
+  it.each([
+    ['plex', plex, 'plex_auth'],
+    ['audiobookshelf', bookshelf, 'audiobookshelf_auth'],
+    ['podcasts', podcasts, 'podcasts_prefs'],
+  ] as const)(
+    'round trips %s and rejects credentials outside its schema',
+    (provider, config, key) => {
+      render(<App appstoreEdition />);
+      sendBridgeMessage('PROVIDER_SAVE', {provider, config});
+      expect(LocalHttpServer.writeStorage).toHaveBeenCalledWith(key, JSON.stringify(config));
+      expect(injectedBridge().providers[provider]).toEqual(config);
+      sendBridgeMessage('PROVIDER_SAVE', {provider, config: {...config, password: 'x'}});
+      expect(LocalHttpServer.writeStorage).toHaveBeenCalledTimes(1);
+      sendBridgeMessage('ACTIVE_PROVIDER_SAVE', {provider});
+      expect(injectedBridge().activeProvider).toBe(provider);
+    },
+  );
+  it('validates the preferences, URLs and collection sizes before persisting', () => {
+    render(<App />);
+    expect(injectedBridge()).toMatchObject({
+      platform: 'vega',
+      uiPrefs: null,
+      companionStatus: {active: false},
+    });
+    for (const invalid of [
+      {ambientTheme: 'test'},
+      {playbackRate: 4},
+      {eqPreset: 'rock'},
+      {crossfadeSeconds: -1},
+      {replayGainEnabled: 1},
+      {oledDimOnSleep: 'true'},
+      {extra: 1},
+    ])
+      sendBridgeMessage('UI_PREFS_SAVE', {prefs: {...prefs, ...invalid}});
+    sendBridgeMessage('UI_PREFS_SAVE', prefs);
+    for (const invalid of [
+      {feeds: Array(201).fill(podcastFeed)},
+      {feeds: [podcastFeed.url]},
+      {feeds: [{url: podcastFeed.url, title: podcastFeed.title}]},
+      {feeds: [{url: podcastFeed.url, id: podcastFeed.id}]},
+      {feeds: [{...podcastFeed, url: 'https://[::1]'}]},
+      {feeds: [{...podcastFeed, title: 'a'.repeat(2049)}]},
+      {feeds: [{...podcastFeed, author: 'a'.repeat(2049)}]},
+      {feeds: [{...podcastFeed, artworkUrl: podcastFeed.artwork}]},
+      {feeds: [{...podcastFeed, artwork: 'http://example.org/image'}]},
+      {feeds: [{...podcastFeed, artwork: 'https://nas.local/image'}]},
+      {progress: {episode: 25}},
+      {progress: {episode: {positionMs: 2, durationMs: 8}}},
+      {progress: {episode: {...episode, positionMs: -1}}},
+      {progress: {episode: {...episode, durationMs: '20'}}},
+      {progress: {episode: {...episode, updatedAt: Infinity}}},
+      {progress: {episode: {...episode, extra: 1}}},
+      {progress: Object.fromEntries(Array.from({length: 501}, (_, i) => [i, episode]))},
+      {favorites: Array(201).fill('id')},
+      {favorites: [' ']},
+      {favorites: ['a'.repeat(2049)]},
+      {favorites: [2]},
+    ])
+      sendBridgeMessage('PROVIDER_SAVE', {provider: 'podcasts', config: {...podcasts, ...invalid}});
+    for (const [provider, config] of [
+      ['plex', {...plex, serverUrl: 'http://xn--a'}],
+      ['audiobookshelf', {...bookshelf, token: ' '}],
+    ])
+      sendBridgeMessage('PROVIDER_SAVE', {provider, config});
+    expect(LocalHttpServer.writeStorage).not.toHaveBeenCalled();
+    sendBridgeMessage('UI_PREFS_SAVE', {prefs});
+    expect(LocalHttpServer.writeStorage).toHaveBeenCalledWith('ui_prefs', JSON.stringify(prefs));
+    expect(injectedBridge().uiPrefs).toEqual(prefs);
+  });
+  it('accepts podcast limits and optional metadata omissions', () => {
+    render(<App />);
+    const config = {
+      feeds: Array(200).fill({id: 'id', url: podcastFeed.url, title: 'T'}),
+      progress: Object.fromEntries(Array.from({length: 500}, (_, i) => [i, episode])),
+      favorites: ['a'.repeat(2048), ...Array(199).fill('id')],
+    };
+    sendBridgeMessage('PROVIDER_SAVE', {provider: 'podcasts', config});
+    expect(LocalHttpServer.writeStorage).toHaveBeenCalledWith(
+      'podcasts_prefs',
+      JSON.stringify(config),
+    );
+  });
+  it('hydrates only valid schemas from disk', () => {
+    const stored: Record<string, unknown> = {
+      plex_auth: plex,
+      audiobookshelf_auth: {...bookshelf, password: 'x'},
+      podcasts_prefs: podcasts,
+      ui_prefs: prefs,
+    };
+    (LocalHttpServer.readStorage as jest.Mock).mockImplementation(
+      (key) => JSON.stringify(stored[key]) ?? '',
+    );
+    render(<App />);
+    expect(injectedBridge()).toMatchObject({
+      providers: {plex, audiobookshelf: null, podcasts},
+      uiPrefs: prefs,
+    });
+  });
+  it('rejects noncanonical senders and invalid tokens', () => {
+    render(<App />);
+    sendBridgeMessage('COMPANION_START', {}, 'wrong');
+    for (const url of [
+      '',
+      'http://127.0.0.1:18888/index.html',
+      'http://127.0.0.1:18888/spotify-embed.html',
+    ])
+      latestWebView().onMessage({
+        nativeEvent: {
+          url,
+          data: JSON.stringify({type: 'COMPANION_START', bridgeToken: TEST_BRIDGE_TOKEN}),
+        },
+      });
+    expect(LocalHttpServer.startCompanionServer).not.toHaveBeenCalled();
+  });
+  it('publishes status, limits state and forwards commands only while active', () => {
+    jest.useFakeTimers();
+    try {
+      const app = render(<App appstoreEdition />);
+      sendBridgeMessage('COMPANION_START', {});
+      expect(LocalHttpServer.startCompanionServer).toHaveBeenCalledWith(18889);
+      expect(injectedBridge().companionStatus.active).toBe(true);
+      sendBridgeMessage('COMPANION_STATE_UPDATE', {title: 'Track'});
+      for (const payload of [
+        {title: 'é'.repeat(17000)},
+        {bridgeToken: 'x'},
+        {title: TEST_BRIDGE_TOKEN},
+        {title: {password: 'x'}},
+        ['foo'],
+      ])
+        sendBridgeMessage('COMPANION_STATE_UPDATE', payload);
+      expect(LocalHttpServer.setCompanionState).toHaveBeenCalledTimes(1);
+      expect(LocalHttpServer.setCompanionState).toHaveBeenCalledWith('{"title":"Track"}');
+      (LocalHttpServer.consumeCompanionCommands as jest.Mock).mockReturnValueOnce(
+        JSON.stringify([{type: 'next'}, {type: 'switch_provider', provider: 'apple'}]),
+      );
+      act(() => {
+        jest.advanceTimersByTime(500);
+      });
+      sendBridgeMessage('COMPANION_STOP', {});
+      act(() => {
+        jest.advanceTimersByTime(500);
+      });
+      expect(LocalHttpServer.consumeCompanionCommands).toHaveBeenCalledTimes(1);
+      expect(hostEvents()).toEqual([
+        {type: 'COMPANION_STATUS', payload: expect.objectContaining({active: true, pin: '345678'})},
+        {type: 'COMPANION_COMMAND', payload: {type: 'next'}},
+        {type: 'COMPANION_STATUS', payload: {active: false}},
+      ]);
+      sendBridgeMessage('COMPANION_START', {});
+      (LocalHttpServer.isCompanionRunning as jest.Mock).mockReturnValueOnce(false);
+      act(() => {
+        jest.advanceTimersByTime(500);
+      });
+      expect(injectedBridge().companionStatus.active).toBe(false);
+      sendBridgeMessage('COMPANION_START', {});
+      app.unmount();
+      expect(LocalHttpServer.stopCompanionServer).toHaveBeenCalledTimes(2);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+declare const global: {fetch: typeof fetch};
+
+it.each([false, true])('disables host RSS fetch (appstoreEdition=%s)', (appstoreEdition) => {
+  const original = global.fetch;
+  const mockFetch = jest.fn();
+  global.fetch = mockFetch;
+  try {
+    render(<App appstoreEdition={appstoreEdition} />);
+    expect(injectedBridge().supportsPublicRssFetch).toBe(false);
+    mockInject.mockClear();
+    const url = 'https://feeds.example.org/episodes/rss';
+    for (const requestId of [undefined, '', 'a'.repeat(129), 'abc']) {
+      sendBridgeMessage('FETCH_PUBLIC_RSS', {requestId, url});
+    }
+    expect(hostEvents()).toEqual([
+      {
+        type: 'FETCH_PUBLIC_RSS_RESULT',
+        requestId: 'abc',
+        ok: false,
+        error: 'Public RSS host fetch is unavailable on Vega OS.',
+      },
+    ]);
+    expect(mockFetch).not.toHaveBeenCalled();
+  } finally {
+    global.fetch = original;
+  }
 });

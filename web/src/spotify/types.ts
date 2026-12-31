@@ -1,4 +1,12 @@
-import type { AudioQualityInfo, MusicProviderId, ProvidersBridgeState } from '../providers/types';
+import type {
+  AmbientTheme,
+  AudioQualityInfo,
+  EqPreset,
+  MusicProviderId,
+  ProvidersBridgeState,
+  SleepTimerMode,
+  UiPrefs,
+} from '../providers/types';
 
 export interface SpotifyImage {
   url: string;
@@ -147,7 +155,46 @@ export interface CollectionRef {
   imageUrl?: string | null;
 }
 
+export type HostPlatform = 'vega' | 'fireos';
+
+export interface CompanionStatus {
+  active: boolean;
+  ok?: boolean;
+  lanIp?: string | null;
+  port?: number;
+  url?: string | null;
+  pin?: string;
+  /** When the PIN stops working. Phones that are already paired stay connected. */
+  expiresAtMs?: number;
+  error?: string;
+}
+
+/** What the phone remote may see. Both hosts accept flat fields from this list and nothing else. */
+export interface CompanionState {
+  title?: string;
+  artist?: string;
+  album?: string;
+  providerName?: string;
+  provider?: MusicProviderId;
+  isPlaying: boolean;
+  isLive: boolean;
+  canSeek: boolean;
+  positionMs: number;
+  durationMs: number;
+  volume?: number;
+  playbackRate: number;
+  ambientTheme: AmbientTheme;
+  eqPreset: EqPreset;
+  sleepTimer: SleepTimerMode;
+  sleepRemainingMs?: number;
+}
+
 export interface VegaBridgeState {
+  platform?: HostPlatform;
+  /** True when the host answers `FETCH_PUBLIC_RSS` without cookies and checks every redirect. */
+  supportsPublicRssFetch?: boolean;
+  uiPrefs?: UiPrefs | null;
+  companionStatus?: CompanionStatus | null;
   providers?: ProvidersBridgeState;
   activeProvider?: MusicProviderId | null;
   auth?: AuthSession | null;
@@ -164,7 +211,8 @@ declare global {
       postMessage: (message: string) => void;
     };
     __onVegaProviderPaired?: (payload: { provider: MusicProviderId; auth: unknown }) => void;
-    __onVegaMediaKey?: (key: string) => void;
+    __onVegaMediaKey?: (key: string) => boolean | void;
+    __onVegaHostEvent?: (event: unknown) => void;
     __onSpotifyOAuthCallback?: (payload: {
       code?: string;
       state?: string;

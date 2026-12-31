@@ -2,9 +2,9 @@ schema-version = 1
 
 [package]
 title = "VegaPulse"
-version = "0.3.0"
+version = "0.4.0"
 # Floor so local builds pass vpt validate; pass an increasing --build-number for every Appstore upload.
-build-number = 3
+build-number = 4
 id = "com.arcsmiths.vegapulse"
 icon = "@image/vegapulse_icon.png"
 

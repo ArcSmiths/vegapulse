@@ -4,9 +4,10 @@ import type { NavSection, PlayerDiagnostics } from '../spotify/types';
 interface SidebarRailProps {
   activeSection: NavSection;
   onSelect: (section: NavSection) => void;
-  diagnostics: PlayerDiagnostics;
+  diagnostics: PlayerDiagnostics | null;
   providerLabel: string;
-  spotifyActive: boolean;
+  /** The speaker connection to watch, or false for sources that play on their own. */
+  watchesSpeaker: boolean;
 }
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof Home }> = [
@@ -23,13 +24,13 @@ export function SidebarRail({
   onSelect,
   diagnostics,
   providerLabel,
-  spotifyActive,
+  watchesSpeaker,
 }: SidebarRailProps) {
-  const statusClass = !spotifyActive
+  const statusClass = !watchesSpeaker
     ? 'ready'
-    : diagnostics.sdkReady
+    : diagnostics?.sdkReady
       ? 'ready'
-      : diagnostics.lastError
+      : diagnostics?.lastError
         ? 'error'
         : 'warn';
 

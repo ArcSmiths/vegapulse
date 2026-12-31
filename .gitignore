@@ -13,3 +13,9 @@ vega-app/assets/web/
 coverage/
 .tmp/
 .vpkg-build.lock
+fireos-app/.gradle/
+fireos-app/build/
+fireos-app/app/build/
+fireos-app/app/src/main/assets/web/
+fireos-app/local.properties
+*.apk

@@ -18,11 +18,20 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Web typecheck, test, and build
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Web typecheck, test, Appstore audit, and build
         run: |
           npm --prefix web ci
           npm --prefix web run typecheck
           npm --prefix web test
+          VITE_APPSTORE_EDITION=true npm --prefix web run build
+          test ! -e web/dist/spotify-embed.html
+          ! grep -rniE "spotify|apple music" web/dist/assets/*.js
           npm --prefix web run build
 
       - name: LocalHttpServer TypeScript build and test
@@ -39,3 +48,8 @@ jobs:
           npm --prefix vega-app ci
           npx --prefix vega-app tsc --noEmit -p vega-app/tsconfig.json
           npm --prefix vega-app test
+
+      - name: Fire OS Kotlin unit tests
+        run: |
+          cd fireos-app
+          ./gradlew testAppstoreDebugUnitTest testFullDebugUnitTest

@@ -1,22 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { mockMedia } from '../audio/testMedia';
 import { md5Hex } from '../utils/md5';
 import { SubsonicProvider, ping } from './subsonicProvider';
-let audio: HTMLMediaElement;
-function mockMedia() {
-  vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(async function (
-    this: HTMLMediaElement,
-  ) {
-    audio = this;
-    Object.defineProperty(this, 'paused', { value: false, configurable: true });
-    this.dispatchEvent(new Event('playing'));
-  });
-  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(function (
-    this: HTMLMediaElement,
-  ) {
-    Object.defineProperty(this, 'paused', { value: true, configurable: true });
-  });
-  vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined);
-}
 const config = {
   serverUrl: 'https://host.test/navidrome/',
   username: 'Listener',
@@ -34,6 +19,7 @@ const song = {
   samplingRate: 96000,
   suffix: 'flac',
   bitRate: 1024,
+  replayGain: { trackGain: -4.5 },
 };
 const data: Record<string, object> = {
   ping: {},
@@ -161,18 +147,18 @@ it('parses OpenSubsonic synced lyrics and tolerates unsupported servers', async 
   expect(await provider.getTrackLyrics(t)).toBeNull();
 });
 it('scrobbles once for now playing and once at completion or skip, then detaches', async () => {
-  mockMedia();
+  const media = mockMedia();
   const [t] = (await provider.search('Z')).tracks;
   const two = { ...t, uri: 'two', id: 'two' };
   await provider.playTrack(t, [t, two, { ...t, id: 'third', uri: 'third' }]);
-  audio.currentTime = 96;
-  audio.dispatchEvent(new Event('timeupdate'));
-  audio.dispatchEvent(new Event('timeupdate'));
+  media.current.currentTime = 96;
+  media.current.dispatchEvent(new Event('timeupdate'));
+  media.current.dispatchEvent(new Event('timeupdate'));
   await provider.next();
   await provider.next();
   provider.destroy();
-  audio.dispatchEvent(new Event('ended'));
-  expect(audio.paused).toBe(true);
+  media.current.dispatchEvent(new Event('ended'));
+  expect(media.current.paused).toBe(true);
   expect(
     calls.slice(1).map((u) => [u.searchParams.get('id'), u.searchParams.get('submission')]),
   ).toEqual([

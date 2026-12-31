@@ -1,6 +1,9 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mockLocalStorage, mockMedia } from '../audio/testMedia';
+import { clearLyricsCache } from '../spotify/lyrics';
+import type { PlaybackState } from '../spotify/types';
 import { RadioProvider } from './radioProvider';
-import { formatAudioQualityBadge } from './types';
+import { formatAudioQualityBadge, type ProviderTrack } from './types';
 import {
   clearProviderConfig,
   isValidPublicHttpsUrl,
@@ -14,18 +17,14 @@ import {
 } from './storage';
 
 let radio: RadioProvider;
-const onPlayback = vi.fn();
+const onPlayback = vi.fn<(state: PlaybackState | null) => void>();
 const liked = { kind: 'liked' as const, id: 'liked', title: 'Favorites' };
 beforeEach(() => {
-  const data = new Map<string, string>();
-  vi.stubGlobal('localStorage', {
-    getItem: (key: string) => data.get(key) ?? null,
-    setItem: (key: string, value: string) => data.set(key, value),
-    removeItem: (key: string) => data.delete(key),
-    get length() {
-      return data.size;
-    },
-  });
+  mockLocalStorage();
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => new Response(null, { status: 503 })),
+  );
   radio = new RadioProvider({ onPlayback });
 });
 afterEach(() => {
@@ -46,15 +45,10 @@ it('offers ten live MP3 stations without a login and plays the chosen station', 
       codec: 'MP3',
       bitrateKbps: 128,
       directPlay: true,
+      contentType: 'radio',
     });
   }
-  vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(async function (
-    this: HTMLMediaElement,
-  ) {
-    Object.defineProperty(this, 'paused', { value: false });
-  });
-  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined);
-  vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined);
+  mockMedia();
   await radio.playTrack(recentTracks[2], recentTracks);
   expect(onPlayback).toHaveBeenLastCalledWith(
     expect.objectContaining({ isPlaying: true, track: recentTracks[2], durationMs: 0 }),
@@ -235,4 +229,173 @@ it('enforces 200-item caps on favorites and custom stations without mutating pre
   await expect(radio.toggleFavorite(extra, false)).rejects.toThrow(/200/);
   expect(() => radio.addCustomStation('Overflow', 'https://station.test/overflow')).toThrow(/200/);
   expect(radio.addCustomStation('Updated 0', 'https://station.test/0').id).toBe('custom-0');
+});
+
+describe('song on air', () => {
+  const song = {
+    title: 'Teardrop',
+    artist: 'Massive Attack',
+    album: 'Mezzanine',
+    albumArt: 'https://img.example.com/mezzanine.jpg',
+  };
+  let media: ReturnType<typeof mockMedia>;
+  let feed: (url: string, signal: AbortSignal) => Promise<Response>;
+  const http = vi.fn((url: string, init: RequestInit) => feed(url, init.signal!));
+  const shown = () => onPlayback.mock.lastCall?.[0]?.track as ProviderTrack;
+  const songs = (...list: unknown[]) => async () => Response.json({ songs: list });
+  const settle = () => vi.advanceTimersByTimeAsync(0);
+  async function tune(id: string) {
+    const { recentTracks } = await radio.loadHomeData();
+    const station = recentTracks.find((t) => t.id === id)!;
+    await radio.playTrack(station, recentTracks);
+    await settle();
+    return station;
+  }
+  beforeEach(() => {
+    vi.useFakeTimers();
+    media = mockMedia();
+    http.mockClear();
+    onPlayback.mockClear();
+    clearLyricsCache();
+    vi.stubGlobal('fetch', http);
+    feed = songs(song);
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it('shows the current song at once and keeps the station identity and stream', async () => {
+    const station = await tune('soma-groovesalad');
+    expect(http).toHaveBeenCalledExactlyOnceWith(
+      'https://somafm.com/songs/groovesalad.json',
+      expect.objectContaining({ credentials: 'omit' }),
+    );
+    expect(shown()).toMatchObject({
+      id: station.id,
+      uri: station.uri,
+      streamUrl: station.streamUrl,
+      name: 'Teardrop',
+      artists: [{ name: 'Massive Attack' }],
+      album: { name: 'Mezzanine', images: [{ url: song.albumArt }] },
+      liveTrackKey: 'Massive Attack|Teardrop',
+      audioQuality: { isLive: true, contentType: 'radio' },
+    });
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+  });
+  it('polls every 25 seconds without restarting the stream and reports only changes', async () => {
+    await tune('soma-lush');
+    const element = media.current;
+    onPlayback.mockClear();
+    await vi.advanceTimersByTimeAsync(24_999);
+    expect(http).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(http).toHaveBeenCalledTimes(2);
+    expect(onPlayback).not.toHaveBeenCalled();
+    feed = songs({ ...song, title: 'Angel', album: '', albumArt: '' }, song);
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(shown()).toMatchObject({
+      name: 'Angel',
+      liveTrackKey: 'Massive Attack|Angel',
+      album: { name: 'Lush · Live Radio', images: [] },
+    });
+    expect(media.current).toBe(element);
+    expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    ['a server error', async () => new Response(null, { status: 500 })],
+    ['no connection', () => Promise.reject(new TypeError('offline'))],
+    ['malformed JSON', async () => new Response('<html>')],
+    ['an empty list', songs()],
+    ['a null body', async () => Response.json(null)],
+    ['a nameless song', songs({ artist: 'Someone', title: '  ' })],
+  ])('returns to the station name after %s and recovers', async (_, failure) => {
+    const station = await tune('soma-defcon');
+    expect(shown().name).toBe('Teardrop');
+    feed = failure;
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(shown()).toEqual(station);
+    expect(onPlayback.mock.lastCall?.[0]?.isPlaying).toBe(true);
+    feed = songs(song);
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(shown().name).toBe('Teardrop');
+  });
+  it('drops unsafe artwork and non-text values', async () => {
+    feed = songs({ title: 'Real', artist: 7, album: {}, albumArt: 'http://10.0.0.1/a.png' });
+    await tune('soma-lush');
+    expect(shown()).toMatchObject({
+      name: 'Real',
+      artists: [{ name: 'Lush' }],
+      album: { name: 'Lush · Live Radio', images: [] },
+    });
+  });
+  it('ignores a late answer for the previous station', async () => {
+    const answers: ((response: Response) => void)[] = [];
+    const signals: AbortSignal[] = [];
+    feed = (_, signal) => {
+      signals.push(signal);
+      return new Promise((resolve) => answers.push(resolve));
+    };
+    await tune('soma-lush');
+    const next = await tune('soma-indiepop');
+    expect(signals.map((s) => s.aborted)).toEqual([true, false]);
+    answers[0](Response.json({ songs: [{ ...song, title: 'Old' }] }));
+    await settle();
+    expect(shown()).toEqual(next);
+    answers[1](Response.json({ songs: [{ ...song, title: 'New' }] }));
+    await settle();
+    expect(shown()).toMatchObject({ id: 'soma-indiepop', name: 'New' });
+  });
+  it('replaces a request that is still open at the next poll', async () => {
+    const signals: AbortSignal[] = [];
+    feed = (_, signal) => {
+      signals.push(signal);
+      return new Promise(() => undefined);
+    };
+    await tune('soma-lush');
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(signals.map((s) => s.aborted)).toEqual([true, false]);
+  });
+  it('stops polling on pause, resumes on play and stops for good on destroy', async () => {
+    await tune('soma-lush');
+    await radio.togglePlay();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(http).toHaveBeenCalledTimes(1);
+    await radio.togglePlay();
+    await settle();
+    expect(http).toHaveBeenCalledTimes(2);
+    radio.destroy();
+    expect(http.mock.lastCall?.[1].signal?.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(http).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('does not poll for custom stations and clears the previous song', async () => {
+    await tune('soma-lush');
+    http.mockClear();
+    const custom = radio.addCustomStation('Mine', 'https://station.test/live');
+    await tune(custom.id);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(http).not.toHaveBeenCalled();
+    expect(shown()).toMatchObject({ name: 'Mine' });
+    expect(shown().liveTrackKey).toBeUndefined();
+  });
+  it('favorites the station, not the song', async () => {
+    await tune('soma-lush');
+    expect(await radio.toggleFavorite(shown(), false)).toBe(true);
+    const [favorite] = await radio.loadCollectionTracks(liked);
+    expect(favorite.name).toBe('Lush');
+  });
+  it('looks up lyrics for each song and returns them unsynced', async () => {
+    const station = await tune('soma-lush');
+    expect(await radio.getTrackLyrics(station)).toBeNull();
+    const live = shown();
+    feed = async (url) => {
+      const query = new URL(url).searchParams;
+      expect(url).toContain('https://lrclib.net/api/get');
+      return Response.json({ syncedLyrics: '[00:01.00]' + query.get('track_name') });
+    };
+    expect(await radio.getTrackLyrics(live)).toMatchObject({ synced: [], plain: 'Teardrop' });
+    const next = { ...live, name: 'Angel', liveTrackKey: 'Massive Attack|Angel' };
+    expect(await radio.getTrackLyrics(next)).toMatchObject({ synced: [], plain: 'Angel' });
+    expect(await radio.getTrackLyrics({ ...live, liveTrackKey: '|Station ID' })).toBeNull();
+  });
 });

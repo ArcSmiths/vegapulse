@@ -1,12 +1,19 @@
-import type { MusicProviderId } from '../providers/types';
 import { useState } from 'react';
 import { Heart } from 'lucide-react';
+import {
+  albumCard,
+  albumRef,
+  favoritesRef,
+  labelsFor,
+  playlistCard,
+  playlistRef,
+} from '../components/labels';
 import { MediaCard } from '../components/MediaCard';
+import type { MusicProviderId } from '../providers/types';
 import type { CollectionRef, SpotifyAlbum, SpotifyPlaylistSummary } from '../spotify/types';
 
 interface LibraryScreenProps {
   activeProvider: MusicProviderId | null;
-  providerLabel: string;
   supportsFavorites: boolean;
   playlists: SpotifyPlaylistSummary[];
   albums: SpotifyAlbum[];
@@ -16,45 +23,43 @@ interface LibraryScreenProps {
 
 export function LibraryScreen({
   activeProvider,
-  providerLabel,
   supportsFavorites,
   playlists,
   albums,
   likedCount,
   onOpenCollection,
 }: LibraryScreenProps) {
-  const [tab, setTab] = useState<'playlists' | 'albums'>('playlists');
+  const labels = labelsFor(activeProvider);
+  const [tab, setTab] = useState<'playlists' | 'albums'>(
+    activeProvider === 'podcasts' ? 'albums' : 'playlists',
+  );
+  const tabs = [
+    { id: 'playlists' as const, label: labels.playlists, count: playlists.length + Number(supportsFavorites) },
+    { id: 'albums' as const, label: labels.albums, count: albums.length },
+  ];
+  if (activeProvider === 'podcasts') tabs.reverse();
+  const favorites = favoritesRef(likedCount, labels);
 
-  const radio = activeProvider === 'radio';
-  const favorites = radio ? 'Favorite Stations' : 'Liked Songs';
-  const itemLabel = radio ? 'stations' : 'tracks';
   return (
     <div>
       <header className="screen-header">
-        <div>
-          <div className="screen-eyebrow">{providerLabel}</div>
-          <h1 className="screen-title">Library</h1>
-        </div>
-        {!radio && (
-          <div style={{ display: 'flex', gap: 12 }}>
-            <button
-              type="button"
-              data-focusable="true"
-              data-focus-initial="true"
-              data-focus-left="nav-library"
-              className={tab === 'playlists' ? 'btn-primary' : 'btn-secondary'}
-              onClick={() => setTab('playlists')}
-            >
-              Playlists ({playlists.length + Number(supportsFavorites)})
-            </button>
-            <button
-              type="button"
-              data-focusable="true"
-              className={tab === 'albums' ? 'btn-primary' : 'btn-secondary'}
-              onClick={() => setTab('albums')}
-            >
-              Albums ({albums.length})
-            </button>
+        <h1 className="screen-title">Library</h1>
+        {activeProvider !== 'radio' && (
+          <div className="button-row">
+            {tabs.map(({ id, label, count }, i) => (
+              <button
+                key={id}
+                type="button"
+                data-focusable="true"
+                data-focus-initial={i === 0 || undefined}
+                data-focus-left={i === 0 ? 'nav-library' : undefined}
+                className={tab === id ? 'btn-primary' : 'btn-secondary'}
+                aria-pressed={tab === id}
+                onClick={() => setTab(id)}
+              >
+                {label} ({count})
+              </button>
+            ))}
           </div>
         )}
       </header>
@@ -67,76 +72,38 @@ export function LibraryScreen({
               data-focusable="true"
               data-focus-left="nav-library"
               className="media-card"
-              onClick={() =>
-                onOpenCollection({
-                  kind: 'liked',
-                  id: 'liked',
-                  title: favorites,
-                  subtitle: likedCount > 0 ? `${likedCount} saved ${itemLabel}` : 'Your saved favorites',
-                })
-              }
+              onClick={() => onOpenCollection(favorites)}
             >
-              <div
-                className="media-card-art-wrap"
-                style={{
-                  background: 'linear-gradient(135deg, #7c3aed 0%, #10b981 100%)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
+              <span className="media-card-art-wrap favorites-art">
                 <Heart size={64} color="#fff" fill="currentColor" />
-              </div>
-              <div className="media-card-title">{favorites}</div>
-              <div className="media-card-sub">
-                {likedCount > 0 ? `${likedCount} saved ${itemLabel}` : 'Saved collection'}
-              </div>
+              </span>
+              <span className="media-card-title">{favorites.title}</span>
+              <span className="media-card-sub">{favorites.subtitle}</span>
             </button>
           )}
           {!supportsFavorites && playlists.length === 0 && (
-            <div className="empty-state">No playlists yet.</div>
+            <div className="empty-state">No {labels.playlists.toLowerCase()} yet.</div>
           )}
-
-          {playlists.map((pl) => (
+          {playlists.map((playlist) => (
             <MediaCard
-              key={pl.id}
-              title={pl.name}
-              subtitle={pl.owner.display_name || `${pl.tracksTotal} tracks`}
-              imageUrl={pl.images[0]?.url}
-              onClick={() =>
-                onOpenCollection({
-                  kind: 'playlist',
-                  id: pl.id,
-                  title: pl.name,
-                  subtitle: pl.description || `${pl.tracksTotal} tracks`,
-                  uri: pl.uri,
-                  imageUrl: pl.images[0]?.url ?? null,
-                })
-              }
+              key={playlist.id}
+              {...playlistCard(playlist, labels)}
+              onClick={() => onOpenCollection(playlistRef(playlist, labels))}
             />
           ))}
         </div>
       ) : albums.length === 0 ? (
-        <div className="empty-state">No saved albums yet.</div>
+        <div className="empty-state">
+          {labels.spoken ? 'Nothing here yet. Use Search to add some.' : 'No saved albums yet.'}
+        </div>
       ) : (
         <div className="card-grid">
-          {albums.map((album, idx) => (
+          {albums.map((album, i) => (
             <MediaCard
               key={album.id}
-              title={album.name}
-              subtitle={(album.artists ?? []).map((a) => a.name).join(', ')}
-              imageUrl={album.images[0]?.url}
-              focusLeft={idx === 0 ? 'nav-library' : undefined}
-              onClick={() =>
-                onOpenCollection({
-                  kind: 'album',
-                  id: album.id,
-                  title: album.name,
-                  subtitle: (album.artists ?? []).map((a) => a.name).join(', '),
-                  uri: album.uri,
-                  imageUrl: album.images[0]?.url ?? null,
-                })
-              }
+              {...albumCard(album)}
+              focusLeft={i === 0 ? 'nav-library' : undefined}
+              onClick={() => onOpenCollection(albumRef(album))}
             />
           ))}
         </div>

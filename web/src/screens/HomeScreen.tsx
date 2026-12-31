@@ -1,6 +1,20 @@
-import type { MusicProviderId } from '../providers/types';
 import { Heart, Radio } from 'lucide-react';
+import { isSpotify } from '../components/edition';
+import {
+  albumCard,
+  albumRef,
+  favoritesRef,
+  labelsFor,
+  playlistCard,
+  playlistRef,
+} from '../components/labels';
 import { MediaCard } from '../components/MediaCard';
+import { TrackRow } from '../components/TrackRow';
+import {
+  IS_APPSTORE_EDITION,
+  type MusicProviderId,
+  type ProviderTrack,
+} from '../providers/types';
 import type {
   CollectionRef,
   PlaybackState,
@@ -10,27 +24,39 @@ import type {
   SpotifyUserProfile,
 } from '../spotify/types';
 
+export type HomeStatus = 'loading' | 'ready' | 'error';
+
 interface HomeScreenProps {
   activeProvider: MusicProviderId | null;
   providerLabel: string;
   supportsFavorites: boolean;
+  status: HomeStatus;
   user: SpotifyUserProfile | null;
   playlists: SpotifyPlaylistSummary[];
   albums: SpotifyAlbum[];
-  recentTracks: SpotifyTrack[];
+  recentTracks: ProviderTrack[];
   likedCount: number;
   playback: PlaybackState | null;
   localDeviceId: string | null;
   demoMode: boolean;
+  onRetry: () => void;
+  onManageSource: () => void;
   onTransferHere: () => void;
   onOpenCollection: (collection: CollectionRef) => void;
   onPlayTrack: (track: SpotifyTrack, list: SpotifyTrack[]) => void;
+}
+
+function greeting(name?: string | null) {
+  const hour = new Date().getHours();
+  const text = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  return name ? `${text}, ${name.split(' ')[0]}` : text;
 }
 
 export function HomeScreen({
   activeProvider,
   providerLabel,
   supportsFavorites,
+  status,
   user,
   playlists,
   albums,
@@ -39,55 +65,78 @@ export function HomeScreen({
   playback,
   localDeviceId,
   demoMode,
+  onRetry,
+  onManageSource,
   onTransferHere,
   onOpenCollection,
   onPlayTrack,
 }: HomeScreenProps) {
-  const showTransferBanner =
-    Boolean(playback?.device?.id) &&
-    Boolean(localDeviceId) &&
-    playback?.device?.id !== localDeviceId &&
-    activeProvider === 'spotify';
-
-  const greetingName = user?.display_name ? user.display_name.split(' ')[0] : null;
-  const hour = new Date().getHours();
-  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
-
+  const labels = labelsFor(activeProvider);
   const radio = activeProvider === 'radio';
-  const favorites = radio ? 'Favorite Stations' : 'Liked Songs';
-  const itemLabel = radio ? 'stations' : 'tracks';
+  const account = isSpotify(activeProvider);
+  const device = playback?.device;
+  const playsElsewhere =
+    account && Boolean(localDeviceId) && Boolean(device?.id) && device?.id !== localDeviceId;
+  const started = labels.spoken ? recentTracks.filter((track) => track.resumeMs) : [];
+  const recent = labels.spoken ? recentTracks.filter((track) => !track.resumeMs) : recentTracks;
+  const empty = !recentTracks.length && !playlists.length && !albums.length;
+  const title = radio ? 'Live Radio' : activeProvider === 'podcasts' ? 'Podcasts' : greeting(user?.display_name);
+
+  const rows = (heading: string, tracks: ProviderTrack[], first: boolean) =>
+    tracks.length > 0 && (
+      <section className="section-block">
+        <h2 className="section-heading">{heading}</h2>
+        <div className="track-list">
+          {tracks.map((track, i) => (
+            <TrackRow
+              key={track.uri}
+              track={track}
+              index={i}
+              playing={track.uri === playback?.track?.uri}
+              focusLeft="nav-home"
+              initialFocus={first && i === 0}
+              onPlay={() => onPlayTrack(track, tracks)}
+            />
+          ))}
+        </div>
+      </section>
+    );
+  const albumShelf = albums.length > 0 && (
+    <section className="section-block">
+      <h2 className="section-heading">{labels.spoken ? labels.albums : 'Saved Albums'}</h2>
+      <div className="card-grid">
+        {albums.slice(0, 12).map((album, i) => (
+          <MediaCard
+            key={album.id}
+            {...albumCard(album)}
+            focusLeft={i === 0 ? 'nav-home' : undefined}
+            onClick={() => onOpenCollection(albumRef(album))}
+          />
+        ))}
+      </div>
+    </section>
+  );
+
   return (
     <div>
       <header className="screen-header">
-        <div>
-          <div className="screen-eyebrow">
-            {radio
-              ? 'VegaPulse'
-              : demoMode
-                ? 'Preview Mode'
-                : activeProvider === 'spotify'
-                  ? 'Spotify Connect'
-                  : providerLabel}
-          </div>
-          <h1 className="screen-title">
-            {radio ? 'Live Radio' : greetingName ? `${greeting}, ${greetingName}` : greeting}
-          </h1>
-        </div>
-        {activeProvider === 'spotify' && user?.product && (
+        <h1 className="screen-title">{title}</h1>
+        {demoMode && <span className="badge warn">Preview Mode</span>}
+        {!IS_APPSTORE_EDITION && account && user?.product && (
           <span className={`badge ${user.product === 'premium' ? 'ok' : 'warn'}`}>
             {user.product === 'premium' ? 'Spotify Premium' : user.product}
           </span>
         )}
       </header>
 
-      {showTransferBanner && playback?.device && (
+      {playsElsewhere && device && (
         <div className="connect-banner">
           <div className="connect-banner-info">
             <Radio size={28} color="var(--accent)" />
             <div>
-              <div className="connect-banner-title">Playing on {playback.device.name}</div>
+              <div className="connect-banner-title">Playing on {device.name}</div>
               <div className="connect-banner-sub">
-                {playback.track
+                {playback?.track
                   ? `${playback.track.name} by ${playback.track.artists.map((a) => a.name).join(', ')}`
                   : 'Move audio playback to this TV.'}
               </div>
@@ -99,158 +148,152 @@ export function HomeScreen({
         </div>
       )}
 
-      {(supportsFavorites || playlists.length > 0) && (
-        <section className="hero-quick-grid">
-          {supportsFavorites && (
+      {status === 'error' && empty ? (
+        <div className="empty-state" role="alert">
+          <h2>{providerLabel} did not load</h2>
+          <p>Check the connection, then try again.</p>
+          <div className="button-row">
             <button
               type="button"
               data-focusable="true"
-              data-focus-initial={!radio}
+              data-focus-initial="true"
               data-focus-left="nav-home"
-              className="liked-hero"
-              onClick={() =>
-                onOpenCollection({
-                  kind: 'liked',
-                  id: 'liked',
-                  title: favorites,
-                  subtitle: likedCount > 0 ? `${likedCount} saved ${itemLabel}` : 'Your saved library',
-                })
-              }
+              className="btn-primary"
+              onClick={onRetry}
             >
-              <div className="liked-hero-icon">
-                <Heart size={32} fill="currentColor" />
-              </div>
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 24, fontWeight: 800 }}>{favorites}</div>
-                <div style={{ fontSize: 15, color: 'rgba(255,255,255,0.75)', marginTop: 4 }}>
-                  {likedCount > 0 ? `${likedCount} ${itemLabel} ready to play` : 'Play your saved favorites'}
-                </div>
-              </div>
+              Try again
             </button>
-          )}
-
-          {playlists.slice(0, 5).map((pl) => (
-            <button
-              key={pl.id}
-              type="button"
-              data-focusable="true"
-              className="quick-tile"
-              onClick={() =>
-                onOpenCollection({
-                  kind: 'playlist',
-                  id: pl.id,
-                  title: pl.name,
-                  subtitle: pl.description || `${pl.tracksTotal} tracks`,
-                  uri: pl.uri,
-                  imageUrl: pl.images[0]?.url ?? null,
-                })
-              }
-            >
-              {pl.images[0]?.url ? (
-                <img src={pl.images[0].url} alt="" className="quick-tile-art" />
-              ) : (
-                <div className="quick-tile-art media-card-placeholder" />
-              )}
-              <div style={{ minWidth: 0 }}>
-                <div className="quick-tile-title">{pl.name}</div>
-                <div className="quick-tile-sub">{pl.tracksTotal} tracks</div>
-              </div>
+            <button type="button" data-focusable="true" className="btn-secondary" onClick={onManageSource}>
+              Open Sources
             </button>
-          ))}
-        </section>
-      )}
-      {!supportsFavorites && !recentTracks.length && !playlists.length && !albums.length && (
-        <div className="empty-state">Search {providerLabel} for music to play.</div>
-      )}
+          </div>
+        </div>
+      ) : (
+        <>
+          {rows('Continue listening', started, true)}
 
-      {recentTracks.length > 0 && (
-        <section className="section-block">
-          <h2 className="section-heading">
-            {radio ? 'On air' : activeProvider === 'jellyfin' ? 'Recently Added'
-              : activeProvider === 'subsonic' ? 'Shuffle picks' : 'Recently Played'}
-          </h2>
-          <div className={radio ? 'station-grid' : 'card-grid'}>
-            {(radio ? recentTracks : recentTracks.slice(0, 6)).map((track, idx) =>
-              radio ? (
+          {(supportsFavorites || playlists.length > 0) && (
+            <section className="hero-quick-grid">
+              {supportsFavorites && (
                 <button
-                  key={track.id}
-                  data-focus-initial={idx === 0}
+                  type="button"
                   data-focusable="true"
-                  className="station-tile"
-                  onClick={() => onPlayTrack(track, recentTracks)}
+                  data-focus-initial={!radio && started.length === 0}
+                  data-focus-left="nav-home"
+                  className="liked-hero"
+                  onClick={() => onOpenCollection(favoritesRef(likedCount, labels))}
                 >
-                  <Radio size={30} />
-                  <span className="station-name">{track.name}</span>
-                  <span>
-                    {track.artists[0]?.name} · {track.id.startsWith('soma-') ? 'SomaFM' : 'Custom'}
+                  <span className="liked-hero-icon">
+                    <Heart size={32} fill="currentColor" />
+                  </span>
+                  <span className="quick-tile-text">
+                    <span className="liked-hero-title">{labels.favorites}</span>
+                    <span className="quick-tile-sub">
+                      {likedCount > 0
+                        ? `${likedCount} ${labels.items} ready to play`
+                        : `Save ${labels.items} to find them here`}
+                    </span>
                   </span>
                 </button>
-              ) : (
-                <MediaCard
-                  key={`${track.id}-${idx}`}
-                  title={track.name}
-                  subtitle={track.artists.map((a) => a.name).join(', ')}
-                  imageUrl={track.album.images[0]?.url}
-                  focusLeft={idx === 0 ? 'nav-home' : undefined}
-                  onClick={() => onPlayTrack(track, recentTracks)}
-                />
-              ),
-            )}
-          </div>
-        </section>
-      )}
+              )}
+              {playlists.slice(0, 5).map((playlist, i) => (
+                <button
+                  key={playlist.id}
+                  type="button"
+                  data-focusable="true"
+                  data-focus-initial={(!supportsFavorites && !started.length && i === 0) || undefined}
+                  className="quick-tile"
+                  onClick={() => onOpenCollection(playlistRef(playlist, labels))}
+                >
+                  {playlist.images[0]?.url ? (
+                    <img src={playlist.images[0].url} alt="" className="quick-tile-art" />
+                  ) : (
+                    <span className="quick-tile-art media-card-placeholder" />
+                  )}
+                  <span className="quick-tile-text">
+                    <span className="quick-tile-title">{playlist.name}</span>
+                    <span className="quick-tile-sub">
+                      {playlist.tracksTotal} {labels.items}
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </section>
+          )}
 
-      {playlists.length > 0 && (
-        <section className="section-block">
-          <h2 className="section-heading">Your Playlists</h2>
-          <div className="card-grid">
-            {playlists.slice(0, 12).map((pl, idx) => (
-              <MediaCard
-                key={pl.id}
-                title={pl.name}
-                subtitle={pl.owner.display_name || `${pl.tracksTotal} tracks`}
-                imageUrl={pl.images[0]?.url}
-                focusLeft={idx === 0 ? 'nav-home' : undefined}
-                onClick={() =>
-                  onOpenCollection({
-                    kind: 'playlist',
-                    id: pl.id,
-                    title: pl.name,
-                    subtitle: pl.description || `${pl.tracksTotal} tracks`,
-                    uri: pl.uri,
-                    imageUrl: pl.images[0]?.url ?? null,
-                  })
-                }
-              />
-            ))}
-          </div>
-        </section>
-      )}
+          {empty && (
+            <div className="empty-state" role="status">
+              {status === 'loading'
+                ? `Loading ${providerLabel}...`
+                : `Nothing here yet. Use Search to find something on ${providerLabel}.`}
+            </div>
+          )}
 
-      {albums.length > 0 && (
-        <section className="section-block">
-          <h2 className="section-heading">Saved Albums</h2>
-          <div className="card-grid">
-            {albums.slice(0, 12).map((album) => (
-              <MediaCard
-                key={album.id}
-                title={album.name}
-                subtitle={(album.artists ?? []).map((a) => a.name).join(', ')}
-                imageUrl={album.images[0]?.url}
-                onClick={() =>
-                  onOpenCollection({
-                    kind: 'album',
-                    id: album.id,
-                    title: album.name,
-                    subtitle: (album.artists ?? []).map((a) => a.name).join(', '),
-                    uri: album.uri,
-                    imageUrl: album.images[0]?.url ?? null,
-                  })
-                }
-              />
-            ))}
-          </div>
-        </section>
+          {labels.spoken ? (
+            <>
+              {albumShelf}
+              {rows(labels.recent, recent.slice(0, 12), false)}
+            </>
+          ) : (
+            <>
+              {recent.length > 0 && (
+                <section className="section-block">
+                  <h2 className="section-heading">{labels.recent}</h2>
+                  {radio ? (
+                    <div className="station-grid">
+                      {recent.map((track, i) => (
+                        <button
+                          key={track.id}
+                          type="button"
+                          data-focus-initial={i === 0}
+                          data-focusable="true"
+                          className="station-tile"
+                          onClick={() => onPlayTrack(track, recent)}
+                        >
+                          <Radio size={30} />
+                          <span className="station-name">{track.name}</span>
+                          <span>
+                            {track.artists[0]?.name} ·{' '}
+                            {track.id.startsWith('soma-') ? 'SomaFM' : 'Custom'}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="card-grid">
+                      {recent.slice(0, 6).map((track, i) => (
+                        <MediaCard
+                          key={`${track.id}-${i}`}
+                          title={track.name}
+                          subtitle={track.artists.map((a) => a.name).join(', ')}
+                          imageUrl={track.album.images[0]?.url}
+                          focusLeft={i === 0 ? 'nav-home' : undefined}
+                          onClick={() => onPlayTrack(track, recent)}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
+              {playlists.length > 0 && (
+                <section className="section-block">
+                  <h2 className="section-heading">Your Playlists</h2>
+                  <div className="card-grid">
+                    {playlists.slice(0, 12).map((playlist, i) => (
+                      <MediaCard
+                        key={playlist.id}
+                        {...playlistCard(playlist, labels)}
+                        focusLeft={i === 0 ? 'nav-home' : undefined}
+                        onClick={() => onOpenCollection(playlistRef(playlist, labels))}
+                      />
+                    ))}
+                  </div>
+                </section>
+              )}
+              {albumShelf}
+            </>
+          )}
+        </>
       )}
     </div>
   );

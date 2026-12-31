@@ -1,24 +1,36 @@
 import { useState } from 'react';
-import { Laptop, Music2, Play, RefreshCw, Radio, Server } from 'lucide-react';
-import { DashboardQrSvg } from '../components/DashboardQrSvg';
-import { SPOTIFY_REDIRECT_URI, loadSavedClientId, postBridgeMessage, saveClientId } from '../spotify/auth';
+import { Laptop, Music2, Play, Podcast, RefreshCw, Radio, Server } from 'lucide-react';
+import { QrCode } from '../components/QrCode';
 import { IS_APPSTORE_EDITION } from '../providers/types';
+import {
+  SPOTIFY_REDIRECT_URI,
+  loadSavedClientId,
+  postBridgeMessage,
+  saveClientId,
+} from '../spotify/auth';
 import type { PairingInfo } from '../spotify/types';
 
-export interface SpotifySetupProps {
+export interface AccountPairingProps {
   pairing: PairingInfo;
   onStartTvOAuth: (clientId: string) => void;
   busy: boolean;
   error: string | null;
 }
 
-interface OnboardingScreenProps extends SpotifySetupProps {
+interface OnboardingScreenProps extends AccountPairingProps {
   onEnterDemo: () => void;
   onRadio: () => void;
+  onPodcasts: () => void;
   onSources: () => void;
 }
 
-export function OnboardingScreen({ onRadio, onSources, onEnterDemo, ...setup }: OnboardingScreenProps) {
+export function OnboardingScreen({
+  onRadio,
+  onPodcasts,
+  onSources,
+  onEnterDemo,
+  ...setup
+}: OnboardingScreenProps) {
   return (
     <div className="onboarding-shell">
       <div className="welcome">
@@ -27,13 +39,16 @@ export function OnboardingScreen({ onRadio, onSources, onEnterDemo, ...setup }: 
         </div>
         <h1 className="screen-title">VegaPulse for your living room.</h1>
         <p className="screen-subtitle">
-          Tune in to live stations without an account, or bring your own music to the TV.
+          Play live stations and podcasts right away, or bring your own music and audiobooks to the TV.
         </p>
         <button data-focusable="true" data-focus-initial="true" className="btn-primary" onClick={onRadio}>
           <Radio /> Listen to Live Radio Now
         </button>
+        <button data-focusable="true" className="btn-secondary" onClick={onPodcasts}>
+          <Podcast /> Browse Podcasts
+        </button>
         <button data-focusable="true" className="btn-secondary" onClick={onSources}>
-          <Server /> Connect Jellyfin / Navidrome
+          <Server /> Connect Your Server
         </button>
         <button data-focusable="true" className="btn-ghost" onClick={onEnterDemo}>
           <Play /> Explore Preview Mode
@@ -41,28 +56,33 @@ export function OnboardingScreen({ onRadio, onSources, onEnterDemo, ...setup }: 
       </div>
       {IS_APPSTORE_EDITION ? (
         <section className="onboarding-card source-form">
-          <h2>Live Radio</h2>
-          <p>Browse SomaFM, search stations or add a stream URL.</p>
-          <h2>Jellyfin</h2>
-          <p>Enter your server address and approve Quick Connect on another device.</p>
-          <h2>Navidrome</h2>
-          <p>Sign in to your Subsonic-compatible server with your username and password.</p>
+          <h2>Bring your own library</h2>
+          <dl className="source-guide">
+            <dt>Plex</dt>
+            <dd>Link your account with a short code at plex.tv/link.</dd>
+            <dt>Jellyfin</dt>
+            <dd>Enter your server address and approve Quick Connect on another device.</dd>
+            <dt>Navidrome and Subsonic</dt>
+            <dd>Sign in with your username and password.</dd>
+            <dt>Audiobookshelf</dt>
+            <dd>Pick up books and podcasts where you left off.</dd>
+          </dl>
         </section>
       ) : (
-        <SpotifySetup {...setup} />
+        <AccountPairing {...setup} />
       )}
     </div>
   );
 }
 
-export function SpotifySetup({ pairing, onStartTvOAuth, busy, error }: SpotifySetupProps) {
+/** Full edition only. Every use sits behind `IS_APPSTORE_EDITION`, which drops it from that bundle. */
+export function AccountPairing({ pairing, onStartTvOAuth, busy, error }: AccountPairingProps) {
   const [clientId, setClientId] = useState<string>(() => loadSavedClientId());
-  const displayPin = pairing.pin && /^\d{6}$/.test(pairing.pin) ? pairing.pin : '------';
+  const pin = pairing.pin && /^\d{6}$/.test(pairing.pin) ? pairing.pin : '------';
   const expiresLabel = pairing.expiresAtMs
     ? `Expires at ${new Date(pairing.expiresAtMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-    : 'Single-use, 10-minute lifetime';
-
-  const handleTvSignIn = () => {
+    : 'Single use, valid for 10 minutes';
+  const signIn = () => {
     const trimmed = clientId.trim();
     if (!trimmed) return;
     saveClientId(trimmed);
@@ -70,28 +90,17 @@ export function SpotifySetup({ pairing, onStartTvOAuth, busy, error }: SpotifySe
   };
 
   return (
-    <div className="spotify-setup">
+    <div className="account-setup">
       {error && <p role="alert">{error}</p>}
       <section className="onboarding-card">
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-            marginBottom: 10,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <Laptop size={24} color="var(--accent)" />
-            <h2 style={{ margin: 0, fontSize: 24, fontWeight: 700 }}>Pair Spotify from your Mac</h2>
-          </div>
+        <div className="card-title-row">
+          <Laptop size={24} color="var(--accent)" />
+          <h2>Pair Spotify from your Mac</h2>
           {pairing.isNativeHost && (
             <button
               type="button"
               data-focusable="true"
               className="btn-ghost"
-              style={{ padding: '8px 14px', fontSize: 13 }}
               onClick={() => postBridgeMessage('ROTATE_PIN')}
             >
               <RefreshCw size={14} />
@@ -99,78 +108,55 @@ export function SpotifySetup({ pairing, onStartTvOAuth, busy, error }: SpotifySe
             </button>
           )}
         </div>
-        <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: 15, lineHeight: 1.45 }}>
-          1. Add redirect URI{' '}
-          <span className="code-chip" style={{ padding: '2px 7px', fontSize: 13 }}>
-            {SPOTIFY_REDIRECT_URI}
-          </span>{' '}
-          in your Spotify Developer app (Premium required).
+        <p>
+          Add <span className="code-chip">{SPOTIFY_REDIRECT_URI}</span> as a redirect URI in your Spotify
+          Developer app. Spotify Premium is required.
         </p>
-        <p style={{ margin: '8px 0 0 0', color: 'var(--text-secondary)', fontSize: 15, lineHeight: 1.45 }}>
-          2. With your Fire TV Stick connected via VDA, run{' '}
-          <span className="code-chip" style={{ padding: '2px 7px', fontSize: 13 }}>
-            npm run pair
-          </span>{' '}
-          on your Mac and enter this single-use PIN:
+        <p>
+          With your Fire TV Stick connected over VDA, run <span className="code-chip">npm run pair</span>{' '}
+          on your Mac and enter this PIN:
         </p>
-
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 18,
-            marginTop: 18,
-          }}
-        >
-          <div style={{ minWidth: 0 }}>
-            <div
-              className="pin-display"
-              aria-label={`Pairing PIN ${displayPin}`}
-              style={{ gap: 10, margin: '0 0 12px 0' }}
-            >
-              {displayPin.split('').map((digit, index) => (
+        <div className="pairing-row">
+          <div>
+            <div className="pin-display" aria-label={`Pairing PIN ${pin}`}>
+              {Array.from(pin, (digit, index) => (
                 <div key={index} className="pin-digit">
                   {digit}
                 </div>
               ))}
             </div>
-            <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+            <p className="fine-print">
               Sent over VDA loopback (127.0.0.1:{pairing.port}). {expiresLabel}.
-            </div>
+            </p>
           </div>
-          <div
-            style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, flexShrink: 0 }}
-          >
-            <DashboardQrSvg size={98} />
-            <span style={{ fontSize: 11, color: 'var(--text-muted)', textAlign: 'center' }}>
-              Spotify Dashboard
-            </span>
-          </div>
+          <figure className="dashboard-qr">
+            <QrCode
+              text="https://developer.spotify.com/dashboard"
+              label="QR code for the Spotify developer dashboard"
+            />
+            <figcaption>Spotify Dashboard</figcaption>
+          </figure>
         </div>
       </section>
 
       <section className="onboarding-card">
-        <h3 style={{ margin: '0 0 8px 0', fontSize: 20, fontWeight: 700 }}>Or sign in directly on TV</h3>
-        <p style={{ margin: '0 0 14px 0', fontSize: 14, color: 'var(--text-secondary)' }}>
-          Paste your Spotify Client ID (isolated PKCE login window, no Client Secret required).
-        </p>
+        <h2>Or sign in on the TV</h2>
+        <p>Paste your Spotify Client ID. The sign-in window never needs a Client Secret.</p>
         <input
           type="text"
           data-focusable="true"
           className="text-input"
+          aria-label="Spotify Client ID"
           placeholder="Spotify Client ID"
           value={clientId}
           onChange={(e) => setClientId(e.target.value)}
-          style={{ marginBottom: 14 }}
         />
         <button
           type="button"
           data-focusable="true"
           className="btn-secondary"
           disabled={busy || !clientId.trim()}
-          style={{ opacity: busy || !clientId.trim() ? 0.55 : 1 }}
-          onClick={handleTvSignIn}
+          onClick={signIn}
         >
           {busy ? 'Opening Spotify Login...' : 'Sign in with Spotify'}
         </button>

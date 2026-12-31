@@ -1,10 +1,15 @@
-import { Disc3, Pause, Play, SkipBack, SkipForward } from 'lucide-react';
+import { Disc3, Pause, Play, Radio, SkipBack, SkipForward } from 'lucide-react';
 import type { PlaybackState } from '../spotify/types';
-import { formatDuration } from '../utils/ambientColor';
+import { formatClock } from './format';
+import { SleepPill } from './SleepPill';
+import type { SleepState } from './useSleepTimer';
 
 interface MiniPlayerBarProps {
   playback: PlaybackState;
+  /** True from the moment audio is asked for until it plays. */
+  starting: boolean;
   displayPositionMs: number;
+  sleep: SleepState;
   onOpenNowPlaying: () => void;
   onTogglePlay: () => void;
   onPrevious: () => void;
@@ -13,7 +18,9 @@ interface MiniPlayerBarProps {
 
 export function MiniPlayerBar({
   playback,
+  starting,
   displayPositionMs,
+  sleep,
   onOpenNowPlaying,
   onTogglePlay,
   onPrevious,
@@ -21,6 +28,8 @@ export function MiniPlayerBar({
 }: MiniPlayerBarProps) {
   const track = playback.track;
   if (!track) return null;
+  const running = playback.isPlaying || starting;
+  const live = Boolean(track.audioQuality?.isLive);
   const artUrl = track.album?.images?.[0]?.url;
   const artistNames = (track.artists ?? []).map((a) => a.name).join(', ');
   const duration = playback.durationMs || track.duration_ms || 1;
@@ -28,31 +37,30 @@ export function MiniPlayerBar({
 
   return (
     <div className="mini-player" role="region" aria-label="Now playing controls">
-      <button
-        type="button"
-        data-focusable="true"
-        className="mini-track-btn"
-        onClick={onOpenNowPlaying}
-      >
+      <button type="button" data-focusable="true" className="mini-track-btn" onClick={onOpenNowPlaying}>
         {artUrl ? (
           <img src={artUrl} alt="" className="mini-art" />
         ) : (
-          <div className="mini-art media-card-placeholder">
-            <Disc3 size={24} />
-          </div>
+          <span className="mini-art media-card-placeholder">
+            {live ? <Radio size={24} /> : <Disc3 size={24} />}
+          </span>
         )}
-        <div className="track-meta">
-          <div className="track-title">{track.name}</div>
-          <div className="track-artist">
-            {artistNames}
-            {playback.device?.name ? ` • ${playback.device.name}` : ''}
-          </div>
-        </div>
+        <span className="track-meta">
+          <span className="track-title">{track.name}</span>
+          <span className="track-artist">
+            {[artistNames, playback.device?.name].filter(Boolean).join(' · ')}
+          </span>
+        </span>
       </button>
 
-      <div style={{ fontSize: 14, color: 'var(--text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
-        {formatDuration(displayPositionMs)} / {formatDuration(duration)}
-      </div>
+      <SleepPill sleep={sleep} />
+      {live ? (
+        <span className="mini-live">LIVE</span>
+      ) : (
+        <span className="mini-time">
+          {formatClock(displayPositionMs)} / {formatClock(duration)}
+        </span>
+      )}
 
       <div className="mini-actions">
         <button
@@ -68,11 +76,10 @@ export function MiniPlayerBar({
           type="button"
           data-focusable="true"
           className="icon-btn lg"
-          style={{ width: 58, height: 58 }}
-          aria-label={playback.isPlaying ? 'Pause' : 'Play'}
+          aria-label={running ? 'Pause' : 'Play'}
           onClick={onTogglePlay}
         >
-          {playback.isPlaying ? <Pause size={24} fill="currentColor" /> : <Play size={24} fill="currentColor" />}
+          {running ? <Pause size={24} fill="currentColor" /> : <Play size={24} fill="currentColor" />}
         </button>
         <button
           type="button"
@@ -85,9 +92,11 @@ export function MiniPlayerBar({
         </button>
       </div>
 
-      <div className="mini-progress-line">
-        <div className="mini-progress-fill" style={{ width: `${pct}%` }} />
-      </div>
+      {!live && (
+        <div className="mini-progress-line">
+          <div className="mini-progress-fill" style={{ width: `${pct}%` }} />
+        </div>
+      )}
     </div>
   );
 }

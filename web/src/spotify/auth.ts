@@ -1,4 +1,4 @@
-import type { AuthSession, PairingInfo } from './types';
+import type { AuthSession, CompanionState, HostPlatform, PairingInfo } from './types';
 
 export const SPOTIFY_REDIRECT_URI = 'http://127.0.0.1:8888/callback';
 export const DEFAULT_DEVICE_NAME = 'Fire TV Stick 4K';
@@ -309,6 +309,27 @@ export function postBridgeMessage(type: string, payload?: unknown): void {
   } catch {
     // Ignore bridge failures
   }
+}
+
+export function isNativeHost(): boolean {
+  return typeof window !== 'undefined' && !!window.ReactNativeWebView?.postMessage;
+}
+
+export function getHostPlatform(): HostPlatform | null {
+  if (!isNativeHost()) return null;
+  return window.__VEGA_BRIDGE__?.platform ?? 'vega';
+}
+
+export function startCompanion(): void {
+  postBridgeMessage('COMPANION_START', {});
+}
+
+export function stopCompanion(): void {
+  postBridgeMessage('COMPANION_STOP', {});
+}
+
+export function sendCompanionState(state: CompanionState): void {
+  postBridgeMessage('COMPANION_STATE_UPDATE', state);
 }
 
 export function saveAuthSession(session: AuthSession): void {
